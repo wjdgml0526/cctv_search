@@ -1,0 +1,29 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# 데이터·결과물: 사람 얼굴이 나온다
+cache/
+outputs/
+*.avi
+*.smi
+*.mp4
+*.jpg
+*.png
+
+# 모델 가중치 (ultralytics가 실행 폴더에 받아 둔다)
+*.pt
+
+# ultralytics가 만드는 폴더
+runs/
+weights/
+
+# 비밀값
+.env
