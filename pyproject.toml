@@ -7,7 +7,10 @@ requires-python = ">=3.14"
 dependencies = [
     "jinja2>=3.1.6",
     "lap>=0.5.14",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
     "openai>=3.55.0",
+    "opencv-python>=5.1.0.95",
     "ultralytics>=8.4.215",
 ]
 
@@ -16,3 +19,6 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.5",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

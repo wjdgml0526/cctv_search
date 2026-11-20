@@ -36,7 +36,10 @@ source = { virtual = "." }
 dependencies = [
     { name = "jinja2" },
     { name = "lap" },
+    { name = "matplotlib" },
+    { name = "numpy" },
     { name = "openai" },
+    { name = "opencv-python" },
     { name = "ultralytics" },
 ]
 
@@ -50,7 +53,10 @@ dev = [
 requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "lap", specifier = ">=0.5.14" },
+    { name = "matplotlib", specifier = ">=3.11.2" },
+    { name = "numpy", specifier = ">=2.5.5" },
     { name = "openai", specifier = ">=3.55.0" },
+    { name = "opencv-python", specifier = ">=5.1.0.95" },
     { name = "ultralytics", specifier = ">=8.4.215" },
 ]
 
