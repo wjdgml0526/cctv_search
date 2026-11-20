@@ -16,15 +16,15 @@ import cv2
 import numpy as np
 
 from cctv.track import TrackParams, save_tracks, track_video
-from cctv.video import real_time, start_time
+from cctv.video import real_time, start_time, video_key
 
 THUMB_W = 480
 
 
-def load_segments(folder: str) -> list[tuple[float, float]]:
-    cache = Path("cache/motion") / f"{folder}.json"
+def load_segments(key: str) -> list[tuple[float, float]]:
+    cache = Path("cache/motion") / f"{key}.json"
     if not cache.exists():
-        src = Path("outputs/motion") / f"{folder}_vt16_segments.csv"
+        src = Path("outputs/motion") / f"{key}_vt16_segments.csv"
         with open(src) as f:
             rows = list(csv.DictReader(f))
         segs = [(float(r["start_ms"]), float(r["end_ms"])) for r in rows]
@@ -39,21 +39,21 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("outputs/tracks"))
     args = ap.parse_args()
 
-    folder = args.video.parent.name
+    key = video_key(args.video)
     start = start_time(args.video)
-    segs = load_segments(folder)
+    segs = load_segments(key)
     params = TrackParams()
     tracks = track_video(
         args.video,
         segs,
-        Path("cache/grids") / folder,
+        Path("cache/grids") / key,
         params,
         label_time=lambda ms: real_time(start, ms).strftime("%H:%M:%S"),
     )
-    save_tracks(Path("cache/tracks") / f"{folder}.json", tracks, params)
+    save_tracks(Path("cache/tracks") / f"{key}.json", tracks, params)
 
     args.out.mkdir(parents=True, exist_ok=True)
-    with open(args.out / f"{folder}_tracks.csv", "w", newline="") as f:
+    with open(args.out / f"{key}_tracks.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(
             [
@@ -106,14 +106,14 @@ def main() -> None:
             [np.hstack(thumbs[i : i + 4]) for i in range(0, len(thumbs), 4)]
         )
         cv2.imwrite(
-            str(args.out / f"{folder}_grids.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85]
+            str(args.out / f"{key}_grids.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85]
         )
 
     moved = [t for t in tracks if t.moved]
     by_cls: dict[str, list[int]] = {}
     for t in tracks:
         by_cls.setdefault(t.cls, [0, 0])[0 if t.moved else 1] += 1
-    print(f"{folder}: 구간 {len(segs)}개, 트랙 {len(tracks)}개(움직임 {len(moved)}개)")
+    print(f"{key}: 구간 {len(segs)}개, 트랙 {len(tracks)}개(움직임 {len(moved)}개)")
     for c, (m, s) in sorted(by_cls.items()):
         print(f"  {c}: 움직임 {m}, 정지 {s}")
 

@@ -105,7 +105,7 @@ def detect_motion(video: Path, params: MotionParams | None = None) -> MotionResu
     last_ms = 0.0
     while cap.grab():
         ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-        last_ms = ms
+        last_ms = max(last_ms, ms)  # MEVA 영상은 마지막 프레임 몇 장의 POS_MSEC가 0으로 나온다
         if ms < next_ms - 1.0:  # 1ms 허용: 199.99ms 같은 값 때문에 한 장 건너뛰지 않게
             continue
         while next_ms <= ms + 1.0:

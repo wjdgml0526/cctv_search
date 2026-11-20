@@ -3,7 +3,7 @@
 실행(프로젝트 폴더에서):
     uv run python -m scripts.motion_check /hdd/data/cctv_data/000000/CH02.avi outputs/motion --vt 16 8
 
-폴더 이름(HHMMSS)과 smi 날짜로 실제 시각을 계산한다. 계산 시각은 녹화기 시각과
+smi(또는 MEVA 파일 이름)의 시작 시각으로 실제 시각을 계산한다. 계산 시각은 녹화기 시각과
 몇 초 차이 날 수 있다(cctv_search 위키 "화면 표시").
 """
 
@@ -20,8 +20,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from cctv.motion import MotionParams, MotionResult, detect_motion
+from cctv.video import start_time, video_key
 
-RECORD_DATE = datetime(2026, 11, 3)  # smi에 적힌 녹화 날짜
 TILE = (480, 270)
 MAX_SEGMENTS_IN_SHEET = 40
 N_MISSED = 30
@@ -177,15 +177,13 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    folder = args.video.parent.name  # HHMMSS
-    start = RECORD_DATE + timedelta(
-        hours=int(folder[:2]), minutes=int(folder[2:4]), seconds=int(folder[4:6])
-    )
+    key = video_key(args.video)
+    start = start_time(args.video)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for vt in args.vt:
         params = MotionParams(var_threshold=vt)
         result = detect_motion(args.video, params)
-        prefix = f"{folder}_vt{vt:g}"
+        prefix = f"{key}_vt{vt:g}"
         save_outputs(args.video, result, params, start, args.out_dir, prefix)
         total = sum(e - s for s, e in result.segments) / 1000
         print(

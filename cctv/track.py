@@ -10,6 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from cctv.video import video_key
+
 
 @dataclass
 class TrackParams:
@@ -21,7 +23,10 @@ class TrackParams:
     tracker: str = "bytetrack.yaml"
     min_move_ratio: float = 0.5  # 박스 높이의 이 비율 이상 움직여야 움직인 트랙
     min_frames: int = 3  # 이보다 짧은 트랙은 버린다
-    crop_every: int = 3  # 격자용 잘라 두기는 이 프레임마다(15fps → 5fps)
+    crop_ms: float = 200.0  # 트랙마다 격자용 잘라 두기 간격(5장/초)
+    # 직전에 처리한 프레임과 이 간격 이내면 건너뛴다. 30fps 영상을 15fps로 처리한다
+    # (15fps 영상은 간격이 66.7ms라 건너뛰지 않는다)
+    min_gap_ms: float = 60.0
     grid_n: int = 6
     crop_scale: float = 1.5  # 박스를 이만큼 넓혀 자른다
     cell: tuple[int, int] = (320, 400)  # 격자 칸 크기 (가로, 세로)
@@ -128,7 +133,8 @@ def track_video(
     segs = sorted(segments)
     si = 0
     cur: dict | None = None  # 지금 구간의 트랙 기록
-    frame_i = 0
+    last_ms = -1e9  # 직전에 처리한 프레임 시각
+    key = video_key(video)
 
     def finish_segment(seg_idx: int, data: dict) -> None:
         for tid, d in data.items():
@@ -139,7 +145,7 @@ def track_video(
             h = float(np.median([b[3] - b[1] for b in boxes]))
             cls = names[int(np.bincount(d["cls"]).argmax())]
             tr = Track(
-                id=f"{video.parent.name}-{seg_idx:03d}-{tid}",
+                id=f"{key}-{seg_idx:03d}-{tid}",
                 cls=cls,
                 conf=round(float(np.mean(d["conf"])), 3),
                 start_ms=d["boxes"][0][0],
@@ -168,12 +174,15 @@ def track_video(
             si += 1
         if si >= len(segs) or ms < segs[si][0]:
             continue
+        first = cur is None
+        if not first and ms - last_ms < p.min_gap_ms:
+            continue
         ok, frame = cap.retrieve()
         if not ok:
             continue
-        first = cur is None
+        last_ms = ms
         if first:
-            cur, frame_i = {}, 0
+            cur = {}
         # 구간 첫 프레임은 persist=False로 추적기를 새로 만든다(구간 사이는 끊겨 있다)
         r = model.track(
             frame,
@@ -195,9 +204,8 @@ def track_video(
                 d["boxes"].append((ms, tuple(b)))
                 d["cls"].append(c)
                 d["conf"].append(cf)
-                if frame_i % p.crop_every == 0:
+                if not d["crops"] or ms - d["crops"][-1][0] >= p.crop_ms:
                     d["crops"].append((ms, crop(frame, b, p.crop_scale)))
-        frame_i += 1
     if cur is not None:
         finish_segment(si, cur)
     cap.release()
