@@ -1,11 +1,14 @@
+import math
+
 import pytest
 
-from cctv.search import JUDGE_SCHEMA, JUDGE_SYSTEM, search, select_tracks, validate_query
+from cctv.llm import yes_share
+from cctv.search import order_candidates, search, validate_query
 from cctv.track import Track
 
 
-def _t(tid, cls, moved=True, grid="g.jpg"):
-    return Track(tid, cls, 0.9, 0.0, 1000.0, moved, "위로", 10, grid=grid if moved else "")
+def _t(tid, cls, moved=True, grid="g.jpg", start=0.0):
+    return Track(tid, cls, 0.9, start, start + 1000.0, moved, "위로", 10, grid=grid if moved else "")
 
 
 def test_validate_query_drops_unknown_and_duplicates():
@@ -23,53 +26,94 @@ def test_validate_query_rejects_empty():
         validate_query({"targets": ["person"], "zones": [], "question": ""}, [])
 
 
-def test_select_tracks():
-    ts = [_t("a", "person"), _t("b", "car"), _t("c", "person", moved=False), _t("d", "suitcase")]
-    assert [t.id for t in select_tracks(ts, ["person", "suitcase"])] == ["a", "d"]
+def test_order_candidates_puts_targets_first_without_dropping_others():
+    ts = [
+        _t("v-000-1", "dog", start=0.0),
+        _t("v-000-2", "cat", start=500.0),
+        _t("v-000-3", "cat", moved=False),  # 정지 트랙은 격자가 없어 판단할 수 없다
+        _t("v-000-4", "cat", start=100.0),
+        _t("u-000-5", "car", start=0.0),
+    ]
+    ids = [t.id for t in order_candidates(ts, ["cat"])]
+    assert ids == ["v-000-4", "v-000-2", "u-000-5", "v-000-1"]
+
+
+def test_yes_share_merges_case_and_space_variants():
+    lp = math.log
+    p, mass = yes_share([("yes", lp(0.5)), ("Yes", lp(0.1)), (" no", lp(0.2)), ("The", lp(0.2))], "yes")
+    assert abs(p - 0.75) < 1e-9 and abs(mass - 0.8) < 1e-9
+
+
+def test_yes_share_falls_back_to_chosen_answer():
+    assert yes_share([("The", 0.0)], "no") == (0.0, 0.0)
+    assert yes_share([("The", 0.0)], "yes") == (1.0, 0.0)
 
 
 class FakeLLM:
     model = "fake"
 
+    def __init__(self):
+        self.reasons = 0
+
     def json(self, messages, schema, max_tokens=300):
-        if "targets" in schema["properties"]:
-            return {"targets": ["person"], "zones": [], "question": "Is it X?"}
-        # 판단: 트랙 id를 알 수 없으니 이미지 경로로 답을 정한다
+        return {"targets": ["person"], "zones": [], "question": "Is this X?"}
+
+    def yes_prob(self, messages):
+        # 트랙 id를 알 수 없으니 이미지 경로로 답을 정한다: y.jpg(base64 "eWVz")만 yes
         url = messages[1]["content"][0]["image_url"]["url"]
-        return {"match": url.endswith("eWVz"), "confidence": 0.8, "reason": "r"}
+        return (0.9 if url.endswith("eWVz") else 0.2), 1.0
+
+    def text(self, messages, max_tokens=100):
+        self.reasons += 1
+        return "r"
 
 
-def test_search_sorts_matches_first(tmp_path):
+def _grids(tmp_path):
     yes, no = tmp_path / "y.jpg", tmp_path / "n.jpg"
     yes.write_bytes(b"yes")  # base64 "eWVz"
     no.write_bytes(b"no")
-    ts = [_t("n", "person", grid=str(no)), _t("y", "person", grid=str(yes)), _t("c", "car")]
-    res = search(FakeLLM(), "사람", ts, workers=2)
+    return str(yes), str(no)
+
+
+def test_search_scores_all_classes_and_reasons_only_matches(tmp_path):
+    yes, no = _grids(tmp_path)
+    ts = [_t("v-000-1", "person", grid=no), _t("v-000-2", "dog", grid=yes)]
+    llm = FakeLLM()
+    seen = []
+    res = search(llm, "사람", ts, workers=2, on_result=seen.append)
     assert res["query"]["targets"] == ["person"]
-    assert [r["track_id"] for r in res["results"]] == ["y", "n"]
-    assert res["results"][0]["match"] and not res["results"][1]["match"]
+    # 라벨이 targets에 없는 dog도 판단하고, 점수 높은 순으로 정렬한다
+    assert [r["track_id"] for r in res["results"]] == ["v-000-2", "v-000-1"]
+    top, low = res["results"]
+    assert top["match"] and top["p_match"] == 0.9 and top["reason"] == "r" and not top["target"]
+    assert low["match"] is False and low["reason"] == ""
+    assert llm.reasons == 1  # 이유는 match인 트랙에만 받는다
+    assert len(seen) == 2
+
+
+def test_search_budget_judges_in_order_and_counts_left(tmp_path):
+    yes, no = _grids(tmp_path)
+    ts = [
+        _t("v-000-1", "dog", grid=yes),
+        _t("v-000-2", "person", grid=no, start=0.0),
+        _t("v-000-3", "person", grid=no, start=10.0),
+    ]
+    res = search(FakeLLM(), "사람", ts, workers=1, budget=1)
+    assert [r["track_id"] for r in res["results"]] == ["v-000-2"]
+    assert res["candidates"] == 3 and res["left"] == {"target": 1, "other": 1}
 
 
 class FailingLLM(FakeLLM):
-    def json(self, messages, schema, max_tokens=300):
-        if "match" in schema["properties"] and messages[1]["content"][0]["image_url"]["url"].endswith("eWVz"):
-            raise ValueError("cut off")
-        return super().json(messages, schema, max_tokens)
+    def yes_prob(self, messages):
+        if messages[1]["content"][0]["image_url"]["url"].endswith("eWVz"):
+            raise ValueError("server down")
+        return super().yes_prob(messages)
 
 
 def test_search_records_judge_error_last(tmp_path):
-    yes, no = tmp_path / "y.jpg", tmp_path / "n.jpg"
-    yes.write_bytes(b"yes")  # 이 트랙의 판단은 실패한다
-    no.write_bytes(b"no")
-    ts = [_t("y", "person", grid=str(yes)), _t("n", "person", grid=str(no))]
+    yes, no = _grids(tmp_path)
+    ts = [_t("v-000-1", "person", grid=yes), _t("v-000-2", "person", grid=no)]
     res = search(FailingLLM(), "사람", ts, workers=2)
-    assert [r["track_id"] for r in res["results"]] == ["n", "y"]
+    assert [r["track_id"] for r in res["results"]] == ["v-000-2", "v-000-1"]
     failed = res["results"][-1]
-    assert failed["match"] is None and "ValueError" in failed["error"]
-
-
-def test_judge_prompt_names_schema_keys_in_order():
-    # 스키마는 모델에게 보이지 않는다. 프롬프트가 키를 빠뜨리면 공백 폭주가 난다(2026-11-25)
-    keys = list(JUDGE_SCHEMA["properties"])
-    pos = [JUDGE_SYSTEM.rfind(k) for k in keys]
-    assert all(i >= 0 for i in pos) and pos == sorted(pos)
+    assert failed["match"] is None and failed["p_match"] is None and "ValueError" in failed["error"]

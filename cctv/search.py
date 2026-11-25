@@ -1,12 +1,15 @@
 """프롬프트로 트랙을 찾는다.
 
 1. 프롬프트 → {"targets": [COCO 클래스], "zones": [...], "question": "..."}
-2. 움직인 트랙 중 targets 클래스만 고른다(zones 필터는 구역을 그린 뒤에 붙인다)
-3. 트랙마다 격자 이미지 + question → {"match", "confidence", "reason"}
+2. 움직인 트랙을 모두 후보로 두고 순서만 정한다(targets 클래스 먼저). 라벨로 거르지 않는다:
+   YOLO가 잘못 분류한 트랙(예: dog로 잡힌 고양이)도 예산 안에서 멀티모달이 보게 한다.
+3. 순서대로 예산만큼 점수를 매긴다: 격자 이미지 + question에 yes/no 한 토큰으로 답하게 하고
+   P(yes)를 p_match로 쓴다. 기준값 이상인 트랙에만 이유 한 문장을 따로 받는다.
 """
 
 import json
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -32,40 +35,34 @@ COCO_CLASSES = [
 PARSE_SYSTEM = (
     "You turn a user's search request about CCTV footage into a query.\n"
     "The footage was processed by an object detector with the COCO classes listed below, "
-    "and each detected object was tracked. Only tracks of the classes you choose in "
-    '"targets" will be inspected, one track at a time.\n'
+    "and each detected object was tracked. Tracks are inspected one at a time. Tracks of "
+    'the classes you choose in "targets" are inspected first, but tracks of other classes '
+    "may be inspected too, because the detector sometimes gives the wrong class.\n"
     "- targets: the COCO classes of the tracked object that the request is about. "
     "For actions done by people, choose person. If a class is easily confused with "
-    "another (suitcase/backpack/handbag, car/truck/bus), include all of them.\n"
+    "another (suitcase/backpack/handbag, car/truck/bus, cat/dog), include all of them.\n"
     "- zones: zone names mentioned in the request, chosen only from the zone list. "
     "Empty if none.\n"
     "- question: one yes/no question in English about ONE tracked object, which will be "
-    "shown as a grid of crops of that object at several moments. "
+    "shown as a grid of crops of that object at several moments. The object may be of any "
+    "kind, so the question must ask both what the object is and the condition in the "
+    "request (e.g. 'Is this a person carrying a heavy object?', not 'Is the person "
+    "carrying a heavy object?'). "
     "When the request names a kind of object that covers several classes, use a general "
     "word for it (e.g. vehicle for car/truck/bus, bag for suitcase/backpack/handbag).\n"
     "COCO classes: {classes}\nZones: {zones}"
 )
 
-JUDGE_SYSTEM = (
+_GRID_INTRO = (
     "You review crops from a CCTV camera. "
     "The image is a grid of crops of ONE tracked object at different moments; "
     "the time is written at the top-left of each crop. "
-    "Answer the question about that object. "
-    "confidence is how sure you are that your match value is correct (0.0-1.0). "
-    # 키 순서 = 스키마 순서. 이유를 먼저 쓰고 판단하게 한다
-    "Reply in JSON with keys reason (one sentence), match, confidence."
 )
-
-JUDGE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "reason": {"type": "string"},
-        "match": {"type": "boolean"},
-        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-    },
-    "required": ["reason", "match", "confidence"],
-    "additionalProperties": False,
-}
+# 이유를 먼저 쓰게 하면 답의 확률이 0이나 1로 몰려 점수로 쓸 수 없었다(2026-11-25 MEVA)
+SCORE_SYSTEM = _GRID_INTRO + "Answer the question about that object with only yes or no."
+REASON_SYSTEM = (
+    _GRID_INTRO + "In one sentence, describe what you see that answers the question about that object."
+)
 
 
 def query_schema(zones: list[str]) -> dict:
@@ -113,59 +110,101 @@ def parse_prompt(llm, prompt: str, zones: list[str] | None = None) -> dict:
     return validate_query(q, zones)
 
 
-def select_tracks(tracks: list[Track], targets: list[str]) -> list[Track]:
-    return [t for t in tracks if t.moved and t.grid and t.cls in targets]
+def video_of(track_id: str) -> str:
+    """트랙 id `<video_key>-<구간>-<추적기 번호>`에서 video_key."""
+    return track_id.rsplit("-", 2)[0]
 
 
-def judge(llm, track: Track, question: str) -> dict:
-    msgs = [
-        {"role": "system", "content": JUDGE_SYSTEM},
+def order_candidates(tracks: list[Track], targets: list[str]) -> list[Track]:
+    """판단할 후보와 순서. 격자가 있는(움직인) 트랙만 판단할 수 있다.
+
+    순서: targets 클래스 먼저 → 영상 → 시작 시각.
+    직렬 → 병렬 2단계에서 앞에 (묶음, ROI 밖인지)가 붙는다.
+    """
+    cands = [t for t in tracks if t.moved and t.grid]
+    return sorted(cands, key=lambda t: (t.cls not in targets, video_of(t.id), t.start_ms))
+
+
+def _messages(system: str, track: Track, question: str) -> list[dict]:
+    return [
+        {"role": "system", "content": system},
         {"role": "user", "content": [image_part(track.grid), {"type": "text", "text": question}]},
     ]
-    r = llm.json(msgs, JUDGE_SCHEMA)
-    return {
-        "match": bool(r["match"]),
-        "confidence": float(r["confidence"]),
-        "reason": str(r["reason"]),
-    }
 
 
-def _safe_judge(llm, track: Track, question: str) -> dict:
+def judge(llm, track: Track, question: str, threshold: float) -> dict:
+    p, mass = llm.yes_prob(_messages(SCORE_SYSTEM, track, question))
+    r = {"p_match": p, "match": p >= threshold, "yn_mass": mass, "reason": ""}
+    if r["match"]:
+        r["reason"] = llm.text(_messages(REASON_SYSTEM, track, question))
+    return r
+
+
+def _safe_judge(llm, track: Track, question: str, threshold: float) -> dict:
     try:
-        return judge(llm, track, question)
+        return judge(llm, track, question, threshold)
     except Exception as e:  # 한 트랙 실패로 검색 전체를 멈추지 않는다
-        return {"match": None, "confidence": None, "reason": "", "error": f"{type(e).__name__}: {e}"}
+        return {"p_match": None, "match": None, "reason": "", "error": f"{type(e).__name__}: {e}"}
 
 
-def search(llm, prompt: str, tracks: list[Track], zones=None, workers: int = 8) -> dict:
+def search(
+    llm,
+    prompt: str,
+    tracks: list[Track],
+    zones=None,
+    workers: int = 8,
+    budget: int = 300,
+    threshold: float = 0.5,
+    on_result: Callable[[dict], None] | None = None,
+) -> dict:
+    """budget: 점수를 매길 트랙 수(0이면 모두). on_result: 판단 하나가 끝날 때마다 부른다."""
     query = parse_prompt(llm, prompt, zones)
-    chosen = select_tracks(tracks, query["targets"])
-    with ThreadPoolExecutor(workers) as ex:
-        answers = list(ex.map(lambda t: _safe_judge(llm, t, query["question"]), chosen))
-    results = [
-        {
+    cands = order_candidates(tracks, query["targets"])
+    chosen = cands[:budget] if budget else cands
+    left = cands[len(chosen) :]
+
+    def run(t: Track) -> dict:
+        r = {
             "track_id": t.id,
             "cls": t.cls,
+            "target": t.cls in query["targets"],
             "start_ms": t.start_ms,
             "end_ms": t.end_ms,
             "grid": t.grid,
-            **a,
+            **_safe_judge(llm, t, query["question"], threshold),
         }
-        for t, a in zip(chosen, answers)
-    ]
-    # 맞다는 것부터(확신도 높은 순), 아니라는 것(확신도 낮은 순), 실패한 것은 맨 뒤
-    def order(r):
-        if r["match"] is None:
-            return (2, 0.0)
-        return (0, -r["confidence"]) if r["match"] else (1, r["confidence"])
+        if on_result:
+            on_result(r)
+        return r
 
-    results.sort(key=order)
-    return {"prompt": prompt, "query": query, "model": llm.model, "results": results}
+    # 스레드 풀은 넣은 순서대로 꺼내므로 앞 순서의 후보부터 판단한다
+    with ThreadPoolExecutor(workers) as ex:
+        results = list(ex.map(run, chosen))
+    # 점수 높은 순, 실패한 것은 맨 뒤
+    results.sort(key=lambda r: (r["p_match"] is None, -(r["p_match"] or 0.0)))
+    return {
+        "prompt": prompt,
+        "query": query,
+        "model": llm.model,
+        "budget": budget,
+        "threshold": threshold,
+        "candidates": len(cands),
+        "left": {
+            "target": sum(t.cls in query["targets"] for t in left),
+            "other": sum(t.cls not in query["targets"] for t in left),
+        },
+        "results": results,
+    }
 
 
-def save_result(result: dict, out_dir: Path = Path("outputs/search")) -> Path:
+def result_path(prompt: str, out_dir: Path = Path("outputs/search")) -> Path:
+    """결과 파일 경로 `<시각>_<프롬프트>.json`. 진행 기록은 같은 이름의 .jsonl에 둔다."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^\w가-힣]+", "_", result["prompt"]).strip("_")[:40]
-    path = out_dir / f"{datetime.now():%Y%m%d-%H%M%S}_{slug}.json"
+    slug = re.sub(r"[^\w가-힣]+", "_", prompt).strip("_")[:40]
+    return out_dir / f"{datetime.now():%Y%m%d-%H%M%S}_{slug}.json"
+
+
+def save_result(result: dict, path: Path | None = None) -> Path:
+    path = path or result_path(result["prompt"])
     path.write_text(json.dumps(result, ensure_ascii=False, indent=1))
     return path

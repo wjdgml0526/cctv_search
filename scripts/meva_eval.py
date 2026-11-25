@@ -44,6 +44,7 @@ PROMPT_TO_ACTS = {
     "빈손으로 걷는 사람": set(),
 }
 TARGET_ACTS = set().union(*PROMPT_TO_ACTS.values())
+THRESHOLDS = (0.5, 0.7, 0.9, 0.97)
 
 _GEOM = re.compile(r"'g0': '(\d+) (\d+) (\d+) (\d+)'.*'id1': (\d+).*'ts0': (\d+)")
 
@@ -121,6 +122,17 @@ def track_hits_actor(track: Track, actor: Actor, actor_boxes: dict) -> bool:
     return n > 0 and hits >= min(HITS_MIN, n)
 
 
+def average_precision(scored: list[tuple[float, bool]]) -> float:
+    """점수 높은 순으로 줄 세웠을 때 양성마다 그 자리까지의 정밀도를 평균한다."""
+    total = sum(pos for _, pos in scored)
+    tp = acc = 0
+    for i, (_, pos) in enumerate(sorted(scored, key=lambda x: -x[0]), 1):
+        if pos:
+            tp += 1
+            acc += tp / i
+    return acc / total if total else 0.0
+
+
 def match_clip(acts: list[Activity], boxes: dict, tracks: list[Track]) -> None:
     for a in acts:
         for actor in a.actors:
@@ -183,8 +195,11 @@ def main() -> None:
         if want is None:
             print("정답 대응이 없는 프롬프트")
             continue
+        scored = [r for r in judged if r.get("p_match") is not None]
         if not want:
             print("대조군(정답 없음): match=true 수만 본다")
+            for th in THRESHOLDS if scored else ():
+                print(f"  p≥{th}: {sum(r['p_match'] >= th for r in scored)}개")
             continue
         true_ids = {r["track_id"] for r in pos}
         acts = [a for a in all_acts if a.name in want]
@@ -192,6 +207,20 @@ def main() -> None:
         correct = sum(bool(track_acts.get(r["track_id"], set()) & want) for r in pos)
         print(f"재현율 {found}/{len(acts)} = {found / max(1, len(acts)):.0%}")
         print(f"정밀도 {correct}/{len(pos)} = {correct / max(1, len(pos)):.0%}")
+        if not scored:
+            continue
+        is_pos = [bool(track_acts.get(r["track_id"], set()) & want) for r in scored]
+        ap_ = average_precision([(r["p_match"], y) for r, y in zip(scored, is_pos)])
+        print(f"트랙 AP {ap_:.3f} (양성 {sum(is_pos)}개, 무작위면 {sum(is_pos) / len(scored):.3f})")
+        for th in THRESHOLDS:
+            sel = [(r, y) for r, y in zip(scored, is_pos) if r["p_match"] >= th]
+            ids = {r["track_id"] for r, _ in sel}
+            rec = sum(bool(a.tracks & ids) for a in acts)
+            prec = sum(y for _, y in sel)
+            print(
+                f"  p≥{th}: {len(sel)}개, 재현율 {rec / max(1, len(acts)):.0%}, "
+                f"정밀도 {prec / max(1, len(sel)):.0%}"
+            )
 
 
 if __name__ == "__main__":
