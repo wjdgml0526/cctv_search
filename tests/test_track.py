@@ -35,3 +35,20 @@ def test_make_grid_shape():
 def test_pick_even():
     assert pick_even(list(range(10)), 3) == [0, 4, 9]
     assert pick_even([1, 2], 6) == [1, 2]
+
+
+def test_save_load_keeps_boxes_and_reads_old_cache(tmp_path):
+    import json
+
+    from cctv.track import Track, TrackParams, load_tracks, save_tracks
+
+    t = Track("v-000-1", "person", 0.9, 0.0, 400.0, True, "위로", 10,
+              foot_path=[(1, 2)], boxes=[(0.0, 1, 2, 3, 4), (200.0, 5, 6, 7, 8)])
+    path = tmp_path / "t.json"
+    save_tracks(path, [t], TrackParams())
+    assert load_tracks(path)[0].boxes == [(0.0, 1, 2, 3, 4), (200.0, 5, 6, 7, 8)]
+
+    old = json.loads(path.read_text())
+    del old["tracks"][0]["boxes"]  # boxes가 생기기 전 캐시
+    path.write_text(json.dumps(old))
+    assert load_tracks(path)[0].boxes == []

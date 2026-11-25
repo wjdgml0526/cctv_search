@@ -45,6 +45,8 @@ class Track:
     n_frames: int
     foot_path: list[tuple[int, int]] = field(default_factory=list)  # 박스 아래쪽 가운데
     grid: str = ""  # 격자 이미지 경로
+    # 크롭 시점(crop_ms 간격)마다 (ms, x1, y1, x2, y2). 정답 대조와 구역 판정에 쓴다
+    boxes: list[tuple[float, int, int, int, int]] = field(default_factory=list)
 
 
 def direction(p0: tuple[float, float], p1: tuple[float, float], min_dist: float) -> str:
@@ -154,6 +156,7 @@ def track_video(
                 direction=direction(feet[0], feet[-1], p.min_move_ratio * h),
                 n_frames=len(boxes),
                 foot_path=[(int(x), int(y)) for x, y in pick_even(feet, p.path_points)],
+                boxes=d["sboxes"],
             )
             if tr.moved and d["crops"]:
                 chosen = pick_even(d["crops"], p.grid_n)
@@ -199,13 +202,14 @@ def track_video(
             conf = r.boxes.conf.tolist()
             for tid, b, c, cf in zip(ids, xyxy, cls, conf):
                 d = cur.setdefault(
-                    tid, {"boxes": [], "cls": [], "conf": [], "crops": []}
+                    tid, {"boxes": [], "cls": [], "conf": [], "crops": [], "sboxes": []}
                 )
                 d["boxes"].append((ms, tuple(b)))
                 d["cls"].append(c)
                 d["conf"].append(cf)
                 if not d["crops"] or ms - d["crops"][-1][0] >= p.crop_ms:
                     d["crops"].append((ms, crop(frame, b, p.crop_scale)))
+                    d["sboxes"].append((round(ms, 1), *(int(v) for v in b)))
     if cur is not None:
         finish_segment(si, cur)
     cap.release()
@@ -221,6 +225,12 @@ def save_tracks(path: Path, tracks: list[Track], params: TrackParams) -> None:
 def load_tracks(path: Path) -> list[Track]:
     data = json.loads(path.read_text())
     return [
-        Track(**{**t, "foot_path": [tuple(p) for p in t["foot_path"]]})
+        Track(
+            **{
+                **t,
+                "foot_path": [tuple(p) for p in t["foot_path"]],
+                "boxes": [tuple(b) for b in t.get("boxes", [])],
+            }
+        )
         for t in data["tracks"]
     ]
