@@ -1,9 +1,10 @@
 import math
+from pathlib import Path
 
 import pytest
 
 from cctv.llm import yes_share
-from cctv.search import order_candidates, search, validate_query
+from cctv.search import order_candidates, save_markdown, search, validate_query
 from cctv.track import Track
 
 
@@ -117,3 +118,17 @@ def test_search_records_judge_error_last(tmp_path):
     assert [r["track_id"] for r in res["results"]] == ["v-000-2", "v-000-1"]
     failed = res["results"][-1]
     assert failed["match"] is None and failed["p_match"] is None and "ValueError" in failed["error"]
+
+
+def test_save_markdown_keeps_top_and_links_grids(tmp_path):
+    yes, no = _grids(tmp_path)
+    ts = [_t("v-000-1", "person", grid=no), _t("v-000-2", "dog", grid=yes)]
+    res = search(FakeLLM(), "사람", ts, workers=1)
+    out = tmp_path / "outputs" / "search"
+    out.mkdir(parents=True)
+    md = save_markdown(res, out / "r.json", top=1)
+    text = md.read_text()
+    assert md.name == "r.md"
+    assert "v-000-2" in text and "v-000-1" not in text  # 상위 1개만
+    link = text.split("![](")[1].split(")")[0]
+    assert (md.parent / link).resolve() == Path(yes).resolve()  # md 기준 상대 경로

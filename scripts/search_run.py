@@ -5,6 +5,7 @@
 
 판단 하나가 끝날 때마다 한 줄씩 출력하고 `<결과>.jsonl`에 덧붙인다.
 끝나면 점수 순으로 정렬한 `<결과>.json`을 저장한다.
+상위 결과를 격자 이미지와 함께 보는 `<결과>.md`도 만든다(VSCode 마크다운 미리보기로 본다).
 """
 
 import argparse
@@ -14,7 +15,7 @@ import time
 from pathlib import Path
 
 from cctv.llm import LLM
-from cctv.search import result_path, save_result, search
+from cctv.search import result_path, save_markdown, save_result, search
 from cctv.track import load_tracks
 
 
@@ -52,6 +53,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--budget", type=int, default=300, help="점수를 매길 트랙 수, 0이면 모두")
     ap.add_argument("--threshold", type=float, default=0.5, help="이 점수 이상이면 match, 이유를 받는다")
+    ap.add_argument("--md-top", type=int, default=30, help=".md에 넣을 점수 상위 트랙 수")
     args = ap.parse_args()
 
     tracks = [t for f in args.tracks for t in load_tracks(f)]
@@ -70,6 +72,7 @@ def main() -> None:
             on_result=progress_printer(path.with_suffix(".jsonl")),
         )
         save_result(res, path)
+        md = save_markdown(res, path, args.md_top)
         rs = res["results"]
         pos = sum(bool(r["match"]) for r in rs)
         err = sum(bool(r.get("error")) for r in rs)
@@ -81,6 +84,7 @@ def main() -> None:
         )
         print(f"  남은 후보: targets 클래스 {res['left']['target']}개, 그 밖 {res['left']['other']}개")
         print(f"  → {path}")
+        print(f"  → {md}")
 
 
 if __name__ == "__main__":

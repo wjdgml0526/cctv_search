@@ -8,6 +8,7 @@
 """
 
 import json
+import os
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -208,3 +209,39 @@ def save_result(result: dict, path: Path | None = None) -> Path:
     path = path or result_path(result["prompt"])
     path.write_text(json.dumps(result, ensure_ascii=False, indent=1))
     return path
+
+
+def save_markdown(result: dict, json_path: Path, top: int = 30) -> Path:
+    """결과 JSON 옆에 같은 이름의 .md를 만든다. 점수 상위 top개를 격자 이미지와 함께 보여 준다.
+    VSCode 마크다운 미리보기(Ctrl+Shift+V)로 본다."""
+    md = json_path.with_suffix(".md")
+    q = result["query"]
+    rs = result["results"]
+    n_match = sum(bool(r["match"]) for r in rs)
+    lines = [
+        f"# {result['prompt']}",
+        "",
+        f"- question: {q['question']}",
+        f"- targets: {', '.join(q['targets'])}",
+        (
+            f"- 모델 {result['model']}, 후보 {result['candidates']}개 중 {len(rs)}개 판단, "
+            f"match(p≥{result['threshold']}) {n_match}개"
+        ),
+        f"- 점수 상위 {min(top, len(rs))}개",
+        "",
+    ]
+    for i, r in enumerate(rs[:top], 1):
+        p = "error" if r["p_match"] is None else f"{r['p_match']:.3f}"
+        s, e = int(r["start_ms"] // 1000), int(r["end_ms"] // 1000)
+        lines += [
+            f"## {i}. p={p} · {r['cls']} · {s // 60:02d}:{s % 60:02d}~{e // 60:02d}:{e % 60:02d}",
+            "",
+            f"`{r['track_id']}`" + (" **match**" if r["match"] else ""),
+            "",
+        ]
+        if r.get("reason") or r.get("error"):
+            lines += [f"> {r.get('error') or r['reason']}", ""]
+        if r.get("grid"):
+            lines += [f"![]({os.path.relpath(r['grid'], md.parent)})", ""]
+    md.write_text("\n".join(lines))
+    return md
