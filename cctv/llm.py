@@ -13,7 +13,7 @@ from pathlib import Path
 
 from openai import OpenAI
 
-BASE_URL = "http://127.0.0.1:8000/v1"
+BASE_URL = "http://127.0.0.1:8001/v1"
 
 
 def yes_share(top: list[tuple[str, float]], chosen: str) -> tuple[float, float]:
