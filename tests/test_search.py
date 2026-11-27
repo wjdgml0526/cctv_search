@@ -53,20 +53,13 @@ def test_yes_share_falls_back_to_chosen_answer():
 class FakeLLM:
     model = "fake"
 
-    def __init__(self):
-        self.reasons = 0
-
     def json(self, messages, schema, max_tokens=300):
         return {"targets": ["person"], "zones": [], "question": "Is this X?"}
 
     def yes_prob(self, messages):
         # 트랙 id를 알 수 없으니 이미지 경로로 답을 정한다: y.jpg(base64 "eWVz")만 yes
         url = messages[1]["content"][0]["image_url"]["url"]
-        return (0.9 if url.endswith("eWVz") else 0.2), 1.0
-
-    def text(self, messages, max_tokens=100):
-        self.reasons += 1
-        return "r"
+        return (0.9, 1.0, "r") if url.endswith("eWVz") else (0.2, 1.0, "")
 
 
 def _grids(tmp_path):
@@ -76,19 +69,17 @@ def _grids(tmp_path):
     return str(yes), str(no)
 
 
-def test_search_scores_all_classes_and_reasons_only_matches(tmp_path):
+def test_search_scores_all_classes_and_keeps_reason(tmp_path):
     yes, no = _grids(tmp_path)
     ts = [_t("v-000-1", "person", grid=no), _t("v-000-2", "dog", grid=yes)]
-    llm = FakeLLM()
     seen = []
-    res = search(llm, "사람", ts, workers=2, on_result=seen.append)
+    res = search(FakeLLM(), "사람", ts, workers=2, on_result=seen.append)
     assert res["query"]["targets"] == ["person"]
     # 라벨이 targets에 없는 dog도 판단하고, 점수 높은 순으로 정렬한다
     assert [r["track_id"] for r in res["results"]] == ["v-000-2", "v-000-1"]
     top, low = res["results"]
     assert top["match"] and top["p_match"] == 0.9 and top["reason"] == "r" and not top["target"]
     assert low["match"] is False and low["reason"] == ""
-    assert llm.reasons == 1  # 이유는 match인 트랙에만 받는다
     assert len(seen) == 2
 
 

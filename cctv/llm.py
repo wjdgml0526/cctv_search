@@ -2,7 +2,7 @@
 
 모델 이름은 서버의 GET /v1/models에서 받는다(cctv_search 위키 "모델 서버").
 - json: json_schema로 형식을 강제하고, 그래도 JSON이 아니면 한 번 더 묻는다.
-- yes_prob: yes/no 한 토큰으로 답하게 하고, 그 토큰의 확률로 점수를 낸다.
+- yes_prob: yes/no로 먼저 답하게 하고, 첫 토큰의 확률로 점수를 낸다. yes면 이유 한 문장을 이어 받는다.
 - text: 자유 문장.
 """
 
@@ -62,24 +62,30 @@ class LLM:
                     raise
         raise AssertionError("unreachable")
 
-    def yes_prob(self, messages: list[dict]) -> tuple[float, float]:
-        """(P(yes), yes·no 확률 합). 답은 yes/no로 강제하고 한 토큰만 받는다.
+    def yes_prob(self, messages: list[dict], max_tokens: int = 150) -> tuple[float, float, str]:
+        """(P(yes), yes·no 확률 합, 이유). 답은 `no` 또는 `yes. <한 문장>`으로 강제한다.
 
+        점수는 첫 토큰(yes/no)의 확률이고, 이유는 yes일 때만 그 뒤에 이어 쓴다.
+        점수와 이유를 따로 부르면 애매한 트랙에서 서로 어긋났다(2026-11-26 강아지 4·5위).
+        이유를 답보다 먼저 쓰게 하면 확률이 0/1로 몰리므로 답이 먼저다(2026-11-25).
         서버 기본값(logprobs_mode=raw_logprobs)이라 logprobs는 강제하기 전 모델의 확률이다.
-        문법이 이 한 토큰에만 걸리므로 공백 폭주가 날 자리가 없다.
+        이유에는 줄바꿈을 막아 공백 폭주가 길게 이어질 자리를 줄인다.
         """
         r = self.client.chat.completions.create(
             model=self.model,
             temperature=0,
-            max_tokens=1,
+            max_tokens=max_tokens,
             messages=messages,
             logprobs=True,
             top_logprobs=10,
-            extra_body={"structured_outputs": {"choice": ["yes", "no"]}},
+            extra_body={"structured_outputs": {"regex": r"no|yes\. [^\n]{1,300}"}},
         )
         c = r.choices[0]
+        content = c.message.content or ""
+        answer, _, reason = content.partition(".")
         top = [(t.token, t.logprob) for t in c.logprobs.content[0].top_logprobs]
-        return yes_share(top, c.message.content or "")
+        p, mass = yes_share(top, answer)
+        return p, mass, reason.strip()
 
     def text(self, messages: list[dict], max_tokens: int = 100) -> str:
         r = self.client.chat.completions.create(

@@ -52,7 +52,7 @@ def main() -> None:
     ap.add_argument("--tracks", type=Path, nargs="+", required=True)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--budget", type=int, default=300, help="점수를 매길 트랙 수, 0이면 모두")
-    ap.add_argument("--threshold", type=float, default=0.5, help="이 점수 이상이면 match, 이유를 받는다")
+    ap.add_argument("--threshold", type=float, default=0.5, help="이 점수 이상이면 match(이유는 모델이 yes로 답할 때 함께 받는다)")
     ap.add_argument("--md-top", type=int, default=30, help=".md에 넣을 점수 상위 트랙 수")
     args = ap.parse_args()
 

@@ -3,8 +3,8 @@
 1. 프롬프트 → {"targets": [COCO 클래스], "zones": [...], "question": "..."}
 2. 움직인 트랙을 모두 후보로 두고 순서만 정한다(targets 클래스 먼저). 라벨로 거르지 않는다:
    YOLO가 잘못 분류한 트랙(예: dog로 잡힌 고양이)도 예산 안에서 멀티모달이 보게 한다.
-3. 순서대로 예산만큼 점수를 매긴다: 격자 이미지 + question에 yes/no 한 토큰으로 답하게 하고
-   P(yes)를 p_match로 쓴다. 기준값 이상인 트랙에만 이유 한 문장을 따로 받는다.
+3. 순서대로 예산만큼 점수를 매긴다: 격자 이미지 + question에 yes/no로 먼저 답하게 하고
+   첫 토큰의 P(yes)를 p_match로 쓴다. yes로 답하면 같은 호출에서 이유 한 문장을 이어 받는다.
 """
 
 import json
@@ -61,9 +61,10 @@ _GRID_INTRO = (
     "the time is written at the top-left of each crop. "
 )
 # 이유를 먼저 쓰게 하면 답의 확률이 0이나 1로 몰려 점수로 쓸 수 없었다(2026-11-25 MEVA)
-SCORE_SYSTEM = _GRID_INTRO + "Answer the question about that object with only yes or no."
-REASON_SYSTEM = (
-    _GRID_INTRO + "In one sentence, describe what you see that answers the question about that object."
+SCORE_SYSTEM = _GRID_INTRO + (
+    "Answer the question about that object with yes or no first. "
+    "If yes, continue with one sentence in Korean describing what you see that answers "
+    "the question (e.g. 'yes. 사람이 상자를 들고 왼쪽으로 걸어간다.'). If no, write only no."
 )
 
 
@@ -135,11 +136,9 @@ def _messages(system: str, track: Track, question: str) -> list[dict]:
 
 
 def judge(llm, track: Track, question: str, threshold: float) -> dict:
-    p, mass = llm.yes_prob(_messages(SCORE_SYSTEM, track, question))
-    r = {"p_match": p, "match": p >= threshold, "yn_mass": mass, "reason": ""}
-    if r["match"]:
-        r["reason"] = llm.text(_messages(REASON_SYSTEM, track, question))
-    return r
+    """이유는 모델이 yes로 답했을 때만 있다. 기준값과는 따로라, match가 아니어도 이유가 있을 수 있다."""
+    p, mass, reason = llm.yes_prob(_messages(SCORE_SYSTEM, track, question))
+    return {"p_match": p, "match": p >= threshold, "yn_mass": mass, "reason": reason}
 
 
 def _safe_judge(llm, track: Track, question: str, threshold: float) -> dict:
