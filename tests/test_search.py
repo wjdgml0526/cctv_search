@@ -123,3 +123,33 @@ def test_save_markdown_keeps_top_and_links_grids(tmp_path):
     assert "v-000-2" in text and "v-000-1" not in text  # 상위 1개만
     link = text.split("![](")[1].split(")")[0]
     assert (md.parent / link).resolve() == Path(yes).resolve()  # md 기준 상대 경로
+
+
+def _p(tid, cls, group, static=False, grids=("g.jpg",), start=0.0):
+    t = Track(tid, cls, 0.9, start, start + 1000.0, False, "제자리", 10)
+    t.group, t.static, t.grids, t.grid = group, static, list(grids), grids[0] if grids else ""
+    return t
+
+
+def test_order_groups_static_and_round_robin_videos():
+    ts = [
+        _p("a-000-1", "person", 3),
+        _p("a-000-2", "car", 1, static=True),
+        _p("a-000-3", "person", 2),
+        _p("a-000-4", "person", 1, start=0),
+        _p("a-000-5", "person", 1, start=10),
+        _p("b-000-1", "person", 1, start=99),
+        _p("b-000-2", "person", 1, grids=()),  # 격자 없음: 후보 아님
+    ]
+    got = [t.id for t in order_candidates(ts, ["person"])]
+    # ① 안에서 영상 a, b를 번갈아 → ① 정지 → ② → ③
+    assert got == ["a-000-4", "b-000-1", "a-000-5", "a-000-2", "a-000-3", "a-000-1"]
+
+
+def test_search_scores_max_window_and_budget_counts_grids(tmp_path):
+    yes, no = _grids(tmp_path)
+    ts = [_p("v-000-1", "person", 1, grids=(no, yes, no)), _p("v-000-2", "person", 1, grids=(no,))]
+    res = search(FakeLLM(), "사람", ts, workers=1, budget=2)
+    (r,) = res["results"]  # 예산 2장이 첫 트랙의 창 2개에 쓰였다
+    assert r["track_id"] == "v-000-1" and r["p_match"] == 0.9 and r["window"] == 1 and r["grid"] == yes
+    assert r["window_p"] == [0.2, 0.9] and res["judged_grids"] == 2

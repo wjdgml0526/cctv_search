@@ -47,6 +47,13 @@ class Track:
     grid: str = ""  # 격자 이미지 경로
     # 크롭 시점(crop_ms 간격)마다 (ms, x1, y1, x2, y2). 정답 대조와 구역 판정에 쓴다
     boxes: list[tuple[float, int, int, int, int]] = field(default_factory=list)
+    # 병렬 2단계(cctv/refine.py). 직렬 캐시에는 없어서 기본값으로 읽힌다
+    group: int = 0  # 1 둘 다, 2 YOLO만, 3 차분만, 0 직렬
+    static: bool = False  # 정지 물체(순서를 뒤로)
+    light: bool = False  # 차분 쪽이 빛 변화 덩어리뿐
+    candidate: str = ""  # 물려받은 후보 id
+    grids: list[str] = field(default_factory=list)  # 시간창마다 격자. grid는 첫 번째
+    windows: list[tuple[float, float]] = field(default_factory=list)  # grids의 시간창
 
 
 def direction(p0: tuple[float, float], p1: tuple[float, float], min_dist: float) -> str:
@@ -230,6 +237,7 @@ def load_tracks(path: Path) -> list[Track]:
                 **t,
                 "foot_path": [tuple(p) for p in t["foot_path"]],
                 "boxes": [tuple(b) for b in t.get("boxes", [])],
+                "windows": [tuple(w) for w in t.get("windows", [])],
             }
         )
         for t in data["tracks"]

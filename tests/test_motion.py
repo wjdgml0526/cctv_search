@@ -1,7 +1,13 @@
 import cv2
 import numpy as np
 
-from cctv.motion import MotionParams, detect_motion, merge_segments
+from cctv.motion import (
+    MotionParams,
+    detect_motion,
+    load_motion,
+    merge_segments,
+    save_motion,
+)
 
 
 def test_merge_empty():
@@ -61,7 +67,26 @@ def test_light_change_is_ignored(tmp_path):
 
     path = tmp_path / "light.avi"
     write_video(path, edit)
-    assert detect_motion(path, PARAMS).segments == []
+    result = detect_motion(path, PARAMS)
+    assert result.segments == []
+    # 버리지 않고 빛 변화 박스로 남긴다(헤드라이트·깜빡이를 놓치지 않으려고)
+    assert result.light_boxes and all(19_500 <= ms <= 21_500 for ms in result.light_boxes)
+    assert result.frame_size == (W, H)
+
+
+def test_save_and_load_motion(tmp_path):
+    def edit(frame, t):
+        if 20 <= t < 22:
+            x = int((t - 20) / 2 * (W - 40))
+            frame[60:120, x : x + 40] = 200
+
+    path = tmp_path / "pass.avi"
+    write_video(path, edit)
+    result = detect_motion(path, PARAMS)
+    save_motion(tmp_path / "m.json", result, PARAMS, str(path))
+    d = load_motion(tmp_path / "m.json")
+    assert d["segments"] == [list(s) for s in result.segments]
+    assert len(d["boxes"]) == len(result.boxes) and d["frame_size"] == [W, H]
 
 
 def test_single_sample_blip_is_ignored(tmp_path):

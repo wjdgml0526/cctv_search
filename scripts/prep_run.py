@@ -1,0 +1,124 @@
+"""병렬 2단계 전처리를 영상마다 돌려 캐시에 저장한다.
+
+실행(프로젝트 폴더에서):
+    uv run python -m scripts.prep_run motion /hdd/data/cctv_data/*/CH02.avi
+    uv run python -m scripts.prep_run sweep  /hdd/data/meva/videos/*.r13.avi   # GPU: vLLM을 내린다
+
+단계(대형폐기물 무단투기 추적 "병렬 2단계 설계"):
+- motion: 배경 차분 구간과 덩어리 박스(빛 변화 포함) → cache/motion/<영상>.json
+- sweep: 영상 전체 YOLO 검출(추적 없음), 정지 표시 → cache/sweep/<영상>.json
+- candidates: 둘을 합쳐 후보 묶음 ①②③ → cache/candidates/<영상>/candidates.json
+- track: 후보 시간창에서만 추적하고 시간창 격자를 만든다 → cache/candidates/<영상>/tracks.json
+이미 캐시가 있으면 건너뛴다(--force로 다시 만든다).
+"""
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+from cctv.video import video_key
+
+STAGES = ("motion", "sweep", "candidates", "track")
+
+
+def run_motion(video: Path, force: bool) -> str:
+    from cctv.motion import MotionParams, detect_motion, save_motion
+
+    out = Path("cache/motion") / f"{video_key(video)}.json"
+    # 직렬 때 만든 캐시(구간만 있음)는 다시 만든다
+    if out.exists() and not force and "light_boxes" in json.loads(out.read_text()):
+        return "있음"
+    params = MotionParams()
+    result = detect_motion(video, params)
+    save_motion(out, result, params, str(video))
+    total = sum(e - s for s, e in result.segments) / 1000
+    return (
+        f"구간 {len(result.segments)}개 {total:.0f}초, 움직임 시점 {len(result.boxes)}개, "
+        f"빛 변화 시점 {len(result.light_boxes)}개"
+    )
+
+
+def run_sweep(video: Path, force: bool) -> str:
+    from cctv.sweep import SweepParams, save_sweep, sweep_video
+
+    out = Path("cache/sweep") / f"{video_key(video)}.json"
+    if out.exists() and not force:
+        return "있음"
+    params = SweepParams()
+    samples = sweep_video(video, params)
+    save_sweep(out, samples, params, str(video))
+    n = sum(len(d) for _, d in samples)
+    st = sum(x[6] for _, d in samples for x in d)
+    return f"표본 {len(samples)}개, 검출 {n}개(정지 {st}개)"
+
+
+def run_candidates(video: Path, force: bool) -> str:
+    from cctv.candidates import CandParams, build_candidates, save_candidates
+    from cctv.motion import load_motion
+    from cctv.sweep import load_sweep
+
+    key = video_key(video)
+    out = Path("cache/candidates") / key / "candidates.json"
+    if out.exists() and not force:
+        return "있음"
+    params = CandParams()
+    cands = build_candidates(
+        key, load_motion(Path("cache/motion") / f"{key}.json"), load_sweep(Path("cache/sweep") / f"{key}.json"), params
+    )
+    save_candidates(out, cands, params)
+    by: dict[str, int] = {}
+    for c in cands:
+        k = f"{'①②③'[c.group - 1]}{'정지' if c.static else ''}{'빛' if c.light else ''}"
+        by[k] = by.get(k, 0) + 1
+    return f"후보 {len(cands)}개 " + ", ".join(f"{k} {v}" for k, v in sorted(by.items()))
+
+
+def run_track(video: Path, force: bool) -> str:
+    from cctv.candidates import load_candidates
+    from cctv.refine import RefineParams, refine_video
+    from cctv.track import save_tracks
+    from cctv.video import real_time, start_time
+
+    key = video_key(video)
+    base = Path("cache/candidates") / key
+    out = base / "tracks.json"
+    if out.exists() and not force:
+        return "있음"
+    start = start_time(video)
+    params = RefineParams()
+    tracks = refine_video(
+        video,
+        load_candidates(base / "candidates.json"),
+        base / "grids",
+        params,
+        label_time=lambda ms: real_time(start, ms).strftime("%H:%M:%S"),
+    )
+    save_tracks(out, tracks, params)
+    with_grid = [t for t in tracks if t.grids]
+    by: dict[int, int] = {}
+    for t in with_grid:
+        by[t.group] = by.get(t.group, 0) + 1
+    return (
+        f"트랙 {len(tracks)}개, 격자 있는 트랙 {len(with_grid)}개 "
+        f"(묶음별 {dict(sorted(by.items()))}), 격자 {sum(len(t.grids) for t in tracks)}장"
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("stage", choices=STAGES)
+    ap.add_argument("videos", type=Path, nargs="+")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    run = {"motion": run_motion, "sweep": run_sweep, "candidates": run_candidates, "track": run_track}[args.stage]
+    videos = [v for v in args.videos if not v.name.startswith("._")]  # 맥 메타데이터 파일
+    for v in videos:
+        t0 = time.perf_counter()
+        msg = run(v, args.force)
+        print(f"[{args.stage}] {video_key(v)}: {msg} ({time.perf_counter() - t0:.0f}초)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

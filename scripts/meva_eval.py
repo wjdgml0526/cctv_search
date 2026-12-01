@@ -3,6 +3,7 @@
 실행(프로젝트 폴더에서):
     uv run python -m scripts.meva_eval                       # 추적 단계 재현율
     uv run python -m scripts.meva_eval --search outputs/search/<결과>.json  # 판단 단계
+    uv run python -m scripts.meva_eval --tracks cache/candidates            # 병렬 2단계 캐시
 
 정답 행동의 등장 물체(사람, 가방 등)와 우리 트랙이 행동 구간 안에서
 IoU 0.3 이상인 시점이 3번 이상(구간 안 박스가 3개보다 적으면 그 박스 모두) 있으면
@@ -144,7 +145,12 @@ def match_clip(acts: list[Activity], boxes: dict, tracks: list[Track]) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--meva", type=Path, default=Path("/hdd/data/meva"))
-    ap.add_argument("--tracks", type=Path, default=Path("cache/tracks"))
+    ap.add_argument(
+        "--tracks",
+        type=Path,
+        default=Path("cache/tracks"),
+        help="cache/tracks(직렬, <영상>.json) 또는 cache/candidates(병렬 2단계, <영상>/tracks.json)",
+    )
     ap.add_argument("--search", type=Path, nargs="*", default=[])
     args = ap.parse_args()
 
@@ -153,7 +159,8 @@ def main() -> None:
     tracks_by_id: dict[str, Track] = {}
     for v in sorted((args.meva / "videos").glob("*.avi")):
         clip = v.name.split(".r13")[0]
-        tracks = load_tracks(args.tracks / f"{clip}.json")
+        nested = args.tracks / clip / "tracks.json"
+        tracks = load_tracks(nested if nested.exists() else args.tracks / f"{clip}.json")
         tracks_by_id.update({t.id: t for t in tracks})
         acts, boxes = load_clip(ann_dir, clip)
         match_clip(acts, boxes, tracks)
@@ -180,7 +187,8 @@ def main() -> None:
 
     out = Path("outputs/eval")
     out.mkdir(parents=True, exist_ok=True)
-    (out / "meva_track_acts.json").write_text(
+    name = "meva_track_acts.json" if args.tracks.name == "tracks" else f"meva_track_acts_{args.tracks.name}.json"
+    (out / name).write_text(
         json.dumps({k: sorted(v) for k, v in track_acts.items()}, ensure_ascii=False, indent=1)
     )
 

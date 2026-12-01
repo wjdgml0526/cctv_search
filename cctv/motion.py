@@ -4,7 +4,8 @@
 CAP_PROP_POS_MSEC로 시각을 구하고, 처음부터 순서대로 읽는다.
 """
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import cv2
@@ -23,7 +24,9 @@ class MotionParams:
     merge_gap_s: float = 10.0
     pad_s: float = 2.0  # 구간 앞뒤 여유
     warmup_s: float = 10.0  # 처음 이 시간은 배경 학습만 한다
-    ncc_max: float = 0.8  # 덩어리 무늬가 배경과 이만큼 비슷하면 빛 변화로 보고 버린다
+    # 덩어리 무늬가 배경과 이만큼 비슷하면 빛 변화로 본다. 움직임 구간에서는 빼지만,
+    # 헤드라이트·깜빡이를 놓치지 않도록 light_boxes에 따로 남긴다(병렬 2단계)
+    ncc_max: float = 0.8
     min_consecutive: int = 2  # 이만큼 연속한 샘플에서 잡혀야 움직임으로 센다
 
     @property
@@ -39,7 +42,10 @@ class MotionResult:
     background: np.ndarray  # 마지막 배경 이미지 (줄인 크기, BGR)
     duration_ms: float
     boxes: dict[float, list[tuple[int, int, int, int]]] = field(default_factory=dict)
-    # 움직임으로 본 시점(ms)마다 남은 덩어리의 박스 (줄인 크기 기준)
+    # 움직임으로 본 시점(ms)마다 남은 덩어리의 박스 (줄인 크기 기준, x, y, w, h)
+    light_boxes: dict[float, list[tuple[int, int, int, int]]] = field(default_factory=dict)
+    # 빛 변화로 걸러진 덩어리의 박스. 연속 조건 없이 그 시점 그대로 남긴다
+    frame_size: tuple[int, int] = (0, 0)  # 원본 (가로, 세로). 박스를 원본 크기로 바꿀 때 쓴다
 
 
 def blob_ncc(gray: np.ndarray, bg_gray: np.ndarray, contour: np.ndarray) -> float:
@@ -98,6 +104,11 @@ def detect_motion(video: Path, params: MotionParams | None = None) -> MotionResu
     fg_per_s: dict[int, float] = {}
     motion_times: list[float] = []
     boxes: dict[float, list[tuple[int, int, int, int]]] = {}
+    light_boxes: dict[float, list[tuple[int, int, int, int]]] = {}
+    frame_size = (
+        int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+        int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+    )
     run: list[tuple[float, list]] = []  # 아직 조건을 못 채운 연속 샘플 (시각, 박스)
     run_len = 0  # 지금까지 이어진 연속 샘플 수
 
@@ -127,11 +138,15 @@ def detect_motion(video: Path, params: MotionParams | None = None) -> MotionResu
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         big = [c for c in contours if cv2.contourArea(c) >= p.min_area]
-        kept = []
+        kept: list = []
         if big:
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             bg_gray = cv2.cvtColor(bg.getBackgroundImage(), cv2.COLOR_BGR2GRAY)
-            kept = [c for c in big if blob_ncc(gray, bg_gray, c) < p.ncc_max]
+            light = []
+            for c in big:
+                (kept if blob_ncc(gray, bg_gray, c) < p.ncc_max else light).append(c)
+            if light:
+                light_boxes[ms] = [tuple(int(v) for v in cv2.boundingRect(c)) for c in light]
         if not kept:
             run, run_len = [], 0
             continue
@@ -158,4 +173,25 @@ def detect_motion(video: Path, params: MotionParams | None = None) -> MotionResu
         background=bg.getBackgroundImage(),
         duration_ms=last_ms,
         boxes=boxes,
+        light_boxes=light_boxes,
+        frame_size=frame_size,
     )
+
+
+def save_motion(path: Path, result: MotionResult, params: MotionParams, source: str) -> None:
+    """구간과 덩어리 박스를 캐시에 저장한다. 박스는 줄인 크기(params.size) 기준이다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "source": source,
+        "params": asdict(params),
+        "frame_size": list(result.frame_size),
+        "duration_ms": result.duration_ms,
+        "segments": result.segments,
+        "boxes": [[ms, bx] for ms, bx in sorted(result.boxes.items())],
+        "light_boxes": [[ms, bx] for ms, bx in sorted(result.light_boxes.items())],
+    }
+    path.write_text(json.dumps(data))
+
+
+def load_motion(path: Path) -> dict:
+    return json.loads(path.read_text())

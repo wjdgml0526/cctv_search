@@ -118,32 +118,68 @@ def video_of(track_id: str) -> str:
     return track_id.rsplit("-", 2)[0]
 
 
+def grids_of(track: Track) -> list[str]:
+    """판단할 격자들. 직렬 캐시(group 0)는 움직인 트랙의 격자 한 장뿐이다."""
+    if track.grids:
+        return track.grids
+    return [track.grid] if track.grid and (track.moved or track.group) else []
+
+
 def order_candidates(tracks: list[Track], targets: list[str]) -> list[Track]:
-    """판단할 후보와 순서. 격자가 있는(움직인) 트랙만 판단할 수 있다.
+    """판단할 후보와 순서. 격자가 있는 트랙만 판단할 수 있다. 거르지 않고 순서만 정한다.
 
-    순서: targets 클래스 먼저 → 영상 → 시작 시각.
-    직렬 → 병렬 2단계에서 앞에 (묶음, ROI 밖인지)가 붙는다.
+    순서: 묶음(① 둘 다 → ② YOLO만 → ③ 차분만) → 정지·빛 변화가 아닌 것 → targets 클래스
+    → 영상마다 번갈아 → 시작 시각. 영상마다 번갈아 보는 것은 예산이 모자랄 때 뒤쪽 영상이
+    통째로 빠지지 않게 하려는 것이다. 구역(ROI)은 나중에 정지 여부 다음에 넣는다.
     """
-    cands = [t for t in tracks if t.moved and t.grid]
-    return sorted(cands, key=lambda t: (t.cls not in targets, video_of(t.id), t.start_ms))
+    cands = [t for t in tracks if grids_of(t)]
+
+    def head(t: Track) -> tuple:
+        return (t.group or 1, t.static or t.light, t.cls not in targets)
+
+    rank: dict[str, int] = {}
+    seen: dict[tuple, int] = {}
+    for t in sorted(cands, key=lambda t: (*head(t), video_of(t.id), t.start_ms)):
+        k = (*head(t), video_of(t.id))
+        rank[t.id] = seen.get(k, 0)
+        seen[k] = rank[t.id] + 1
+    return sorted(cands, key=lambda t: (*head(t), rank[t.id], video_of(t.id), t.start_ms))
 
 
-def _messages(system: str, track: Track, question: str) -> list[dict]:
+def _messages(system: str, grid: str, question: str) -> list[dict]:
     return [
         {"role": "system", "content": system},
-        {"role": "user", "content": [image_part(track.grid), {"type": "text", "text": question}]},
+        {"role": "user", "content": [image_part(grid), {"type": "text", "text": question}]},
     ]
 
 
-def judge(llm, track: Track, question: str, threshold: float) -> dict:
-    """이유는 모델이 yes로 답했을 때만 있다. 기준값과는 따로라, match가 아니어도 이유가 있을 수 있다."""
-    p, mass, reason = llm.yes_prob(_messages(SCORE_SYSTEM, track, question))
-    return {"p_match": p, "match": p >= threshold, "yn_mass": mass, "reason": reason}
+def judge(llm, grids: list[str], question: str, threshold: float) -> dict:
+    """창(격자)마다 점수를 매기고, 트랙 점수는 그 최댓값이다. 이유·격자는 최고 점수 창의 것.
+
+    이유는 모델이 yes로 답했을 때만 있다. 기준값과는 따로라, match가 아니어도 이유가 있을 수 있다.
+    """
+    scores = []
+    best = None
+    for i, g in enumerate(grids):
+        p, mass, reason = llm.yes_prob(_messages(SCORE_SYSTEM, g, question))
+        scores.append(round(p, 4))
+        if best is None or p > best[0]:
+            best = (p, mass, reason, i)
+    p, mass, reason, i = best
+    return {
+        "p_match": p,
+        "match": p >= threshold,
+        "yn_mass": mass,
+        "reason": reason,
+        "grid": grids[i],
+        "window": i,
+        "window_p": scores,
+    }
 
 
-def _safe_judge(llm, track: Track, question: str, threshold: float) -> dict:
+def _safe_judge(llm, grids: list[str], question: str, threshold: float) -> dict:
     try:
-        return judge(llm, track, question, threshold)
+        return judge(llm, grids, question, threshold)
     except Exception as e:  # 한 트랙 실패로 검색 전체를 멈추지 않는다
         return {"p_match": None, "match": None, "reason": "", "error": f"{type(e).__name__}: {e}"}
 
@@ -158,21 +194,36 @@ def search(
     threshold: float = 0.5,
     on_result: Callable[[dict], None] | None = None,
 ) -> dict:
-    """budget: 점수를 매길 트랙 수(0이면 모두). on_result: 판단 하나가 끝날 때마다 부른다."""
+    """budget: 점수를 매길 격자(창) 수(0이면 모두). 트랙의 창은 순서대로 이어서 본다.
+    on_result: 트랙 하나의 판단이 끝날 때마다 부른다."""
     query = parse_prompt(llm, prompt, zones)
     cands = order_candidates(tracks, query["targets"])
-    chosen = cands[:budget] if budget else cands
+    chosen: list[tuple[Track, list[str]]] = []
+    used = 0
+    for t in cands:
+        gs = grids_of(t)
+        if budget:
+            gs = gs[: budget - used]
+            if not gs:
+                break
+        chosen.append((t, gs))
+        used += len(gs)
     left = cands[len(chosen) :]
 
-    def run(t: Track) -> dict:
+    def run(item: tuple[Track, list[str]]) -> dict:
+        t, gs = item
         r = {
             "track_id": t.id,
             "cls": t.cls,
+            "group": t.group,
+            "static": t.static,
+            "light": t.light,
             "target": t.cls in query["targets"],
             "start_ms": t.start_ms,
             "end_ms": t.end_ms,
-            "grid": t.grid,
-            **_safe_judge(llm, t, query["question"], threshold),
+            "grid": gs[0],
+            "n_windows": len(gs),
+            **_safe_judge(llm, gs, query["question"], threshold),
         }
         if on_result:
             on_result(r)
@@ -190,6 +241,7 @@ def search(
         "budget": budget,
         "threshold": threshold,
         "candidates": len(cands),
+        "judged_grids": used,
         "left": {
             "target": sum(t.cls in query["targets"] for t in left),
             "other": sum(t.cls not in query["targets"] for t in left),
