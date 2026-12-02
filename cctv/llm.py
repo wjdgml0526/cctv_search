@@ -9,11 +9,13 @@
 import base64
 import json
 import math
+import threading
 from pathlib import Path
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
 
 BASE_URL = "http://127.0.0.1:8001/v1"
+OPENAI = "openai"  # base_url 자리에 이 값을 주면 OpenAI 공식 API(키는 환경변수 OPENAI_API_KEY)
 
 
 def yes_share(top: list[tuple[str, float]], chosen: str) -> tuple[float, float]:
@@ -40,14 +42,34 @@ def image_part(path: str | Path) -> dict:
 
 class LLM:
     def __init__(self, base_url: str = BASE_URL, model: str | None = None, timeout: float = 120):
-        self.client = OpenAI(base_url=base_url, api_key="EMPTY", timeout=timeout)
+        if base_url == OPENAI:
+            if not model:
+                raise ValueError("OpenAI API는 모델 이름을 직접 정해야 한다")
+            self.client = OpenAI(timeout=timeout)  # 키: OPENAI_API_KEY (uv run --env-file .env)
+        else:
+            self.client = OpenAI(base_url=base_url, api_key="EMPTY", timeout=timeout)
         self.model = model or self.client.models.list().data[0].id
+        self.sampling = {"temperature": 0}  # 받지 않는 모델이면 첫 호출에서 뺀다
+        # 누적 사용량. 비용을 따로 계산할 수 있게 토큰만 센다(가격은 바뀌므로 코드에 두지 않는다)
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0}
+        self._lock = threading.Lock()
+
+    def _count(self, r) -> None:
+        u = getattr(r, "usage", None)
+        details = getattr(u, "completion_tokens_details", None)
+        with self._lock:
+            self.usage["calls"] += 1
+            self.usage["prompt_tokens"] += getattr(u, "prompt_tokens", 0) or 0
+            self.usage["completion_tokens"] += getattr(u, "completion_tokens", 0) or 0
+            self.usage["reasoning_tokens"] += getattr(details, "reasoning_tokens", 0) or 0
+
+    def usage_since(self, before: dict) -> dict:
+        with self._lock:
+            return {k: v - before.get(k, 0) for k, v in self.usage.items()}
 
     def json(self, messages: list[dict], schema: dict, max_tokens: int = 300) -> dict:
         for attempt in range(2):
-            r = self.client.chat.completions.create(
-                model=self.model,
-                temperature=0,
+            r = self._create(
                 max_tokens=max_tokens,
                 messages=messages,
                 response_format={
@@ -55,12 +77,24 @@ class LLM:
                     "json_schema": {"name": "out", "schema": schema, "strict": True},
                 },
             )
+            self._count(r)
             try:
                 return json.loads(r.choices[0].message.content)
             except json.JSONDecodeError:
                 if attempt:
                     raise
         raise AssertionError("unreachable")
+
+    def _create(self, max_tokens: int, **kw):
+        """OpenAI 추론 모델은 max_tokens 대신 max_completion_tokens를 받고 temperature를 거부할 수 있다."""
+        key = "max_tokens" if self.client.base_url.host == "127.0.0.1" else "max_completion_tokens"
+        try:
+            return self.client.chat.completions.create(model=self.model, **{key: max_tokens}, **self.sampling, **kw)
+        except BadRequestError as e:
+            if "temperature" not in str(e) or not self.sampling:
+                raise
+            self.sampling = {}
+            return self.client.chat.completions.create(model=self.model, **{key: max_tokens}, **kw)
 
     def yes_prob(self, messages: list[dict], max_tokens: int = 150) -> tuple[float, float, str]:
         """(P(yes), yes·no 확률 합, 이유). 답은 `no` 또는 `yes. <한 문장>`으로 강제한다.
@@ -80,6 +114,7 @@ class LLM:
             top_logprobs=10,
             extra_body={"structured_outputs": {"regex": r"no|yes\. [^\n]{1,300}"}},
         )
+        self._count(r)
         c = r.choices[0]
         content = c.message.content or ""
         answer, _, reason = content.partition(".")
@@ -91,4 +126,5 @@ class LLM:
         r = self.client.chat.completions.create(
             model=self.model, temperature=0, max_tokens=max_tokens, messages=messages
         )
+        self._count(r)
         return (r.choices[0].message.content or "").strip()

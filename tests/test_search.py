@@ -153,3 +153,92 @@ def test_search_scores_max_window_and_budget_counts_grids(tmp_path):
     (r,) = res["results"]  # 예산 2장이 첫 트랙의 창 2개에 쓰였다
     assert r["track_id"] == "v-000-1" and r["p_match"] == 0.9 and r["window"] == 1 and r["grid"] == yes
     assert r["window_p"] == [0.2, 0.9] and res["judged_grids"] == 2
+
+
+def test_widen_if_none_stops_when_targets_match(tmp_path):
+    yes, _ = _grids(tmp_path)
+    ts = [_t("v-000-1", "person", grid=yes), _t("v-000-2", "dog", grid=yes)]
+    res = search(FakeLLM(), "사람", ts, workers=1)
+    # person에서 찾았으니 dog로 넓히지 않는다
+    assert [r["track_id"] for r in res["results"]] == ["v-000-1"]
+    assert res["stages"] == 1 and res["left"] == {"target": 0, "other": 1}
+
+
+def test_widen_never_and_always(tmp_path):
+    yes, no = _grids(tmp_path)
+    ts = [_t("v-000-1", "person", grid=no), _t("v-000-2", "dog", grid=yes)]
+    never = search(FakeLLM(), "사람", ts, workers=1, widen="never")
+    assert [r["track_id"] for r in never["results"]] == ["v-000-1"]
+    both = search(FakeLLM(), "사람", [_t("v-000-1", "person", grid=yes), ts[1]], workers=1, widen="always")
+    assert len(both["results"]) == 2 and both["stages"] == 1
+    with pytest.raises(ValueError):
+        search(FakeLLM(), "사람", ts, widen="sometimes")
+
+
+def test_widen_if_none_moves_to_other_classes_with_stage(tmp_path):
+    yes, no = _grids(tmp_path)
+    ts = [_t("v-000-1", "person", grid=no), _t("v-000-2", "dog", grid=yes)]
+    res = search(FakeLLM(), "사람", ts, workers=1)
+    assert {r["track_id"]: r["stage"] for r in res["results"]} == {"v-000-2": 2, "v-000-1": 1}
+    assert res["stages"] == 2
+
+
+class AttrLLM:
+    model = "fake-attr"
+
+    def __init__(self):
+        self.schemas = []
+
+    def json(self, messages, schema, max_tokens=300):
+        self.schemas.append(schema)
+        if messages[0]["content"].startswith("You turn"):
+            assert "subject" in schema["properties"]
+            return {"targets": ["person"], "zones": [], "question": "q", "subject": " 사람 ",
+                    "attributes": ["흰 모자를 썼다", "흰 모자를 썼다", " "]}
+        url = messages[1]["content"][0]["image_url"]["url"]
+        score = 80 if url.endswith("eWVz") else -5  # 범위 밖 점수는 0~100으로 자른다
+        return {"subject": "yes", "attributes": [{"name": "흰 모자를 썼다", "answer": "unclear"}],
+                "score": score, "reason": " 모자가 흐리다 "}
+
+
+def test_attr_mode_scores_from_json_and_keeps_answers(tmp_path):
+    yes, no = _grids(tmp_path)
+    llm = AttrLLM()
+    ts = [_t("v-000-1", "person", grid=no), _t("v-000-2", "person", grid=yes)]
+    res = search(llm, "흰 모자 쓴 사람", ts, workers=1, judge_mode="attr")
+    q = res["query"]
+    assert q["subject"] == "사람" and q["attributes"] == ["흰 모자를 썼다"]
+    top, low = res["results"]
+    assert top["track_id"] == "v-000-2" and top["p_match"] == 0.8 and top["match"]
+    assert top["attributes"] == [{"name": "흰 모자를 썼다", "answer": "unclear"}]
+    assert top["reason"] == "모자가 흐리다" and top["subject"] == "yes"
+    assert low["p_match"] == 0.0 and not low["match"]
+    # 판단 스키마는 조건 이름을 해석에서 나온 것만 허락한다
+    judge_schema = llm.schemas[-1]["properties"]["attributes"]["items"]["properties"]["name"]
+    assert judge_schema["enum"] == ["흰 모자를 썼다"]
+
+
+def test_save_markdown_shows_attribute_answers(tmp_path):
+    yes, _ = _grids(tmp_path)
+    res = search(AttrLLM(), "흰 모자 쓴 사람", [_t("v-000-1", "person", grid=yes)], workers=1, judge_mode="attr")
+    md = save_markdown(res, tmp_path / "r.json").read_text()
+    assert "대상: 사람, 조건: 흰 모자를 썼다" in md
+    assert "대상 yes · 흰 모자를 썼다 unclear" in md
+
+
+def test_llm_counts_usage_from_responses():
+    import threading
+    from types import SimpleNamespace
+
+    from cctv.llm import LLM
+
+    llm = LLM.__new__(LLM)  # 서버에 붙지 않고 사용량 세기만 본다
+    llm.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0}
+    llm._lock = threading.Lock()
+    before = dict(llm.usage)
+    details = SimpleNamespace(reasoning_tokens=16)
+    llm._count(SimpleNamespace(usage=SimpleNamespace(prompt_tokens=581, completion_tokens=26, completion_tokens_details=details)))
+    llm._count(SimpleNamespace(usage=None))  # 사용량이 없어도 호출 수는 센다
+    assert llm.usage_since(before) == {
+        "calls": 2, "prompt_tokens": 581, "completion_tokens": 26, "reasoning_tokens": 16
+    }

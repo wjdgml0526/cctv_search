@@ -9,6 +9,9 @@
 - sweep: 영상 전체 YOLO 검출(추적 없음), 정지 표시 → cache/sweep/<영상>.json
 - candidates: 둘을 합쳐 후보 묶음 ①②③ → cache/candidates/<영상>/candidates.json
 - track: 후보 시간창에서만 추적하고 시간창 격자를 만든다 → cache/candidates/<영상>/tracks.json
+- zones: 카메라마다 화면을 구역으로 나눈다(vLLM 필요, YOLO 안 씀) → cache/zones/<카메라>.json
+  영상들을 카메라별로 묶어 처리한다. --grid 12x8, --out 다른폴더 로 칸 수를 바꿔 비교할 수 있다.
+  --model gpt-6.1-terra 처럼 주면 OpenAI API를 쓴다(uv run --env-file .env ...).
 이미 캐시가 있으면 건너뛴다(--force로 다시 만든다).
 """
 
@@ -17,9 +20,9 @@ import json
 import time
 from pathlib import Path
 
-from cctv.video import video_key
+from cctv.video import camera_key, video_key
 
-STAGES = ("motion", "sweep", "candidates", "track")
+STAGES = ("motion", "sweep", "candidates", "track", "zones")
 
 
 def run_motion(video: Path, force: bool) -> str:
@@ -105,15 +108,44 @@ def run_track(video: Path, force: bool) -> str:
     )
 
 
+def run_zones(camera: str, videos: list[Path], force: bool, out_dir: Path, grid: str, llm) -> str:
+    from cctv.zones import ZoneParams, build_zones
+
+    if (out_dir / f"{camera}.json").exists() and not force:
+        return "있음"
+    cols, rows = map(int, grid.lower().split("x"))
+    r = build_zones(llm, camera, videos, out_dir, ZoneParams(cols=cols, rows=rows))
+    names = ", ".join(f"{z['name']}({len(z['cells'])})" for z in r["zones"])
+    u = r.get("usage") or {}
+    tok = f", 입력 {u.get('prompt_tokens', 0):,}·출력 {u.get('completion_tokens', 0):,}토큰" if u else ""
+    return f"클립 {len(videos)}개, 프레임 {len(r['frames'])}장{', 흑백' if r['gray'] else ''}, 구역 {len(r['zones'])}개: {names}{tok}"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("stage", choices=STAGES)
     ap.add_argument("videos", type=Path, nargs="+")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--grid", default="8x6", help="zones: 열x행")
+    ap.add_argument("--out", type=Path, default=Path("cache/zones"), help="zones: 저장 폴더")
+    ap.add_argument("--model", help="zones: OpenAI 모델 이름(예: gpt-6.1-terra). 없으면 vLLM 서버")
     args = ap.parse_args()
 
-    run = {"motion": run_motion, "sweep": run_sweep, "candidates": run_candidates, "track": run_track}[args.stage]
     videos = [v for v in args.videos if not v.name.startswith("._")]  # 맥 메타데이터 파일
+    if args.stage == "zones":
+        from cctv.llm import LLM, OPENAI
+
+        llm = LLM(OPENAI, args.model) if args.model else LLM()
+        by: dict[str, list[Path]] = {}
+        for v in videos:
+            by.setdefault(camera_key(v), []).append(v)
+        for cam, vs in by.items():
+            t0 = time.perf_counter()
+            msg = run_zones(cam, sorted(vs), args.force, args.out, args.grid, llm)
+            print(f"[zones] {cam}: {msg} ({time.perf_counter() - t0:.0f}초)", flush=True)
+        return
+
+    run = {"motion": run_motion, "sweep": run_sweep, "candidates": run_candidates, "track": run_track}[args.stage]
     for v in videos:
         t0 = time.perf_counter()
         msg = run(v, args.force)

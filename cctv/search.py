@@ -5,6 +5,10 @@
    YOLO가 잘못 분류한 트랙(예: dog로 잡힌 고양이)도 예산 안에서 멀티모달이 보게 한다.
 3. 순서대로 예산만큼 점수를 매긴다: 격자 이미지 + question에 yes/no로 먼저 답하게 하고
    첫 토큰의 P(yes)를 p_match로 쓴다. yes로 답하면 같은 호출에서 이유 한 문장을 이어 받는다.
+   judge_mode="attr"(OpenAI 등 logprobs가 없는 모델)이면 대상·조건마다 yes/no/unclear와
+   0~100 점수를 JSON으로 받고 p_match = 점수/100으로 쓴다.
+넓히기(widen): "if-none"이면 targets 클래스 후보만 먼저 판단하고, match가 하나도 없을 때만
+나머지 클래스로 넘어간다. "never"는 targets만, "always"는 처음부터 모두(이전 방식).
 """
 
 import json
@@ -54,6 +58,13 @@ PARSE_SYSTEM = (
     "word for it (e.g. 차량 for car/truck/bus, 가방 for suitcase/backpack/handbag).\n"
     "COCO classes: {classes}\nZones: {zones}"
 )
+PARSE_ATTR_EXTRA = (
+    "\n- subject: what is searched for, as a short Korean noun (e.g. 사람, 차량, 고양이).\n"
+    "- attributes: the conditions in the request about the subject, each a short Korean "
+    "phrase keeping the request's own words (e.g. ['무거운 물건을 들고 간다'], "
+    "['흰 모자를 썼다', '남색 배낭을 멨다', '파란 자전거를 탄다']). Empty if the request "
+    "names only the subject."
+)
 
 _GRID_INTRO = (
     "You review crops from a CCTV camera. "
@@ -68,20 +79,24 @@ SCORE_SYSTEM = _GRID_INTRO + (
 )
 
 
-def query_schema(zones: list[str]) -> dict:
+def query_schema(zones: list[str], attrs: bool = False) -> dict:
     zone_items = {"type": "string", "enum": zones} if zones else {"type": "string"}
+    props = {
+        "targets": {
+            "type": "array",
+            "items": {"type": "string", "enum": COCO_CLASSES},
+            "minItems": 1,
+        },
+        "zones": {"type": "array", "items": zone_items, "maxItems": len(zones)},
+        "question": {"type": "string"},
+    }
+    if attrs:
+        props["subject"] = {"type": "string"}
+        props["attributes"] = {"type": "array", "items": {"type": "string"}}
     return {
         "type": "object",
-        "properties": {
-            "targets": {
-                "type": "array",
-                "items": {"type": "string", "enum": COCO_CLASSES},
-                "minItems": 1,
-            },
-            "zones": {"type": "array", "items": zone_items, "maxItems": len(zones)},
-            "question": {"type": "string"},
-        },
-        "required": ["targets", "zones", "question"],
+        "properties": props,
+        "required": list(props),
         "additionalProperties": False,
     }
 
@@ -94,21 +109,26 @@ def validate_query(q: dict, zones: list[str]) -> dict:
     question = str(q.get("question", "")).strip()
     if not question:
         raise ValueError(f"질문이 비어 있다: {q}")
-    return {
+    out = {
         "targets": targets,
         "zones": [z for z in q.get("zones", []) if z in zones],
         "question": question,
     }
+    if "subject" in q:
+        out["subject"] = str(q["subject"]).strip() or "물체"
+        out["attributes"] = [a.strip() for a in dict.fromkeys(q.get("attributes", [])) if a.strip()]
+    return out
 
 
-def parse_prompt(llm, prompt: str, zones: list[str] | None = None) -> dict:
+def parse_prompt(llm, prompt: str, zones: list[str] | None = None, attrs: bool = False) -> dict:
     zones = zones or []
     system = PARSE_SYSTEM.format(
         classes=", ".join(COCO_CLASSES), zones=", ".join(zones) or "(none)"
-    )
+    ) + (PARSE_ATTR_EXTRA if attrs else "")
     q = llm.json(
         [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        query_schema(zones),
+        query_schema(zones, attrs),
+        max_tokens=1000,  # 추론 모델은 생각하는 토큰도 여기서 센다
     )
     return validate_query(q, zones)
 
@@ -145,6 +165,71 @@ def order_candidates(tracks: list[Track], targets: list[str]) -> list[Track]:
         seen[k] = rank[t.id] + 1
     return sorted(cands, key=lambda t: (*head(t), rank[t.id], video_of(t.id), t.start_ms))
 
+ATTR_SYSTEM = _GRID_INTRO + (
+    "The user's request and the subject and conditions taken from it are given. "
+    "For the subject and for each condition, answer yes, no, or unclear "
+    "(unclear when the image quality or the view does not let you tell). "
+    "score: 0 to 100, how likely this object is what the request is looking for. "
+    "Unclear conditions lower the score but do not make it 0. "
+    "reason: one sentence in Korean about what you see. "
+    "Reply in JSON with keys subject, attributes (a list of name and answer), score, reason."
+)
+ANSWERS = ["yes", "no", "unclear"]
+
+
+def attr_schema(attributes: list[str]) -> dict:
+    name = {"type": "string", "enum": attributes} if attributes else {"type": "string"}
+    return {
+        "type": "object",
+        "properties": {
+            "subject": {"type": "string", "enum": ANSWERS},
+            "attributes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"name": name, "answer": {"type": "string", "enum": ANSWERS}},
+                    "required": ["name", "answer"],
+                    "additionalProperties": False,
+                },
+            },
+            "score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "reason": {"type": "string"},
+        },
+        "required": ["subject", "attributes", "score", "reason"],
+        "additionalProperties": False,
+    }
+
+
+def attr_text(prompt: str, query: dict) -> str:
+    conds = "\n".join(f"- {a}" for a in query.get("attributes", [])) or "- (없음)"
+    return f"요청: {prompt}\n대상: {query.get('subject', '물체')}\n조건:\n{conds}"
+
+
+def judge_attr(llm, grids: list[str], prompt: str, query: dict, threshold: float) -> dict:
+    """창(격자)마다 대상·조건 답과 점수를 받는다. 트랙 점수는 최댓값, 답·이유는 그 창의 것."""
+    scores, best = [], None
+    for i, g in enumerate(grids):
+        msgs = [
+            {"role": "system", "content": ATTR_SYSTEM},
+            {"role": "user", "content": [image_part(g), {"type": "text", "text": attr_text(prompt, query)}]},
+        ]
+        a = llm.json(msgs, attr_schema(query.get("attributes", [])), max_tokens=1000)
+        p = max(0, min(100, int(a.get("score", 0)))) / 100
+        scores.append(p)
+        if best is None or p > best[0]:
+            best = (p, a, i)
+    p, a, i = best
+    return {
+        "p_match": p,
+        "match": p >= threshold,
+        "reason": str(a.get("reason", "")).strip(),
+        "subject": a.get("subject"),
+        "attributes": a.get("attributes", []),
+        "grid": grids[i],
+        "window": i,
+        "window_p": scores,
+    }
+
 
 def _messages(system: str, grid: str, question: str) -> list[dict]:
     return [
@@ -177,11 +262,28 @@ def judge(llm, grids: list[str], question: str, threshold: float) -> dict:
     }
 
 
-def _safe_judge(llm, grids: list[str], question: str, threshold: float) -> dict:
+def _safe_judge(llm, grids: list[str], question: str, threshold: float, attr=None) -> dict:
+    """attr: (프롬프트, 질의)를 주면 대상·조건 판단(judge_attr), 없으면 yes/no 확률 판단."""
     try:
+        if attr:
+            return judge_attr(llm, grids, attr[0], attr[1], threshold)
         return judge(llm, grids, question, threshold)
     except Exception as e:  # 한 트랙 실패로 검색 전체를 멈추지 않는다
         return {"p_match": None, "match": None, "reason": "", "error": f"{type(e).__name__}: {e}"}
+
+
+def _take(cands: list[Track], room: int | None) -> tuple[list[tuple[Track, list[str]]], int]:
+    """순서대로 격자를 room장까지 고른다(None이면 모두). [(트랙, 격자들)]과 쓴 장 수."""
+    chosen, used = [], 0
+    for t in cands:
+        gs = grids_of(t)
+        if room is not None:
+            gs = gs[: room - used]
+            if not gs:
+                break
+        chosen.append((t, gs))
+        used += len(gs)
+    return chosen, used
 
 
 def search(
@@ -193,24 +295,27 @@ def search(
     budget: int = 300,
     threshold: float = 0.5,
     on_result: Callable[[dict], None] | None = None,
+    widen: str = "if-none",
+    judge_mode: str = "yesno",
 ) -> dict:
     """budget: 점수를 매길 격자(창) 수(0이면 모두). 트랙의 창은 순서대로 이어서 본다.
+    widen: "if-none"(targets 먼저, match가 없을 때만 나머지) / "never"(targets만) / "always"(모두).
+    judge_mode: "yesno"(첫 토큰 확률) / "attr"(대상·조건 답과 0~100 점수, logprobs 없는 모델용).
     on_result: 트랙 하나의 판단이 끝날 때마다 부른다."""
-    query = parse_prompt(llm, prompt, zones)
+    if widen not in ("if-none", "never", "always"):
+        raise ValueError(f"widen: {widen}")
+    attr_mode = judge_mode == "attr"
+    usage0 = dict(getattr(llm, "usage", {}))
+    query = parse_prompt(llm, prompt, zones, attrs=attr_mode)
     cands = order_candidates(tracks, query["targets"])
-    chosen: list[tuple[Track, list[str]]] = []
-    used = 0
-    for t in cands:
-        gs = grids_of(t)
-        if budget:
-            gs = gs[: budget - used]
-            if not gs:
-                break
-        chosen.append((t, gs))
-        used += len(gs)
-    left = cands[len(chosen) :]
+    if widen == "always":
+        stages = [cands]
+    else:
+        stages = [[t for t in cands if t.cls in query["targets"]]]
+        if widen == "if-none":
+            stages.append([t for t in cands if t.cls not in query["targets"]])
 
-    def run(item: tuple[Track, list[str]]) -> dict:
+    def run(item: tuple[Track, list[str]], stage: int) -> dict:
         t, gs = item
         r = {
             "track_id": t.id,
@@ -219,25 +324,42 @@ def search(
             "static": t.static,
             "light": t.light,
             "target": t.cls in query["targets"],
+            "stage": stage,
             "start_ms": t.start_ms,
             "end_ms": t.end_ms,
             "grid": gs[0],
             "n_windows": len(gs),
-            **_safe_judge(llm, gs, query["question"], threshold),
+            **_safe_judge(llm, gs, query["question"], threshold, (prompt, query) if attr_mode else None),
         }
         if on_result:
             on_result(r)
         return r
 
-    # 스레드 풀은 넣은 순서대로 꺼내므로 앞 순서의 후보부터 판단한다
-    with ThreadPoolExecutor(workers) as ex:
-        results = list(ex.map(run, chosen))
+    results: list[dict] = []
+    judged: set[str] = set()
+    used = 0
+    for i, stage in enumerate(stages, 1):
+        if i > 1 and any(r["match"] for r in results):
+            break  # 앞 단계에서 찾았으면 넓히지 않는다
+        room = budget - used if budget else None
+        if room is not None and room <= 0:
+            break
+        chosen, n = _take(stage, room)
+        used += n
+        judged |= {t.id for t, _ in chosen}
+        # 스레드 풀은 넣은 순서대로 꺼내므로 앞 순서의 후보부터 판단한다
+        with ThreadPoolExecutor(workers) as ex:
+            results += list(ex.map(lambda it, st=i: run(it, st), chosen))
+    left = [t for t in cands if t.id not in judged]
     # 점수 높은 순, 실패한 것은 맨 뒤
     results.sort(key=lambda r: (r["p_match"] is None, -(r["p_match"] or 0.0)))
     return {
         "prompt": prompt,
         "query": query,
         "model": llm.model,
+        "judge_mode": judge_mode,
+        "widen": widen,
+        "stages": max((r["stage"] for r in results), default=0),
         "budget": budget,
         "threshold": threshold,
         "candidates": len(cands),
@@ -246,6 +368,7 @@ def search(
             "target": sum(t.cls in query["targets"] for t in left),
             "other": sum(t.cls not in query["targets"] for t in left),
         },
+        "usage": llm.usage_since(usage0) if hasattr(llm, "usage_since") else None,
         "results": results,
     }
 
@@ -275,6 +398,11 @@ def save_markdown(result: dict, json_path: Path, top: int = 30) -> Path:
         "",
         f"- question: {q['question']}",
         f"- targets: {', '.join(q['targets'])}",
+        *(
+            [f"- 대상: {q['subject']}, 조건: {' / '.join(q['attributes']) or '없음'}"]
+            if "subject" in q
+            else []
+        ),
         (
             f"- 모델 {result['model']}, 후보 {result['candidates']}개 중 {len(rs)}개 판단, "
             f"match(p≥{result['threshold']}) {n_match}개"
@@ -291,6 +419,9 @@ def save_markdown(result: dict, json_path: Path, top: int = 30) -> Path:
             f"`{r['track_id']}`" + (" **match**" if r["match"] else ""),
             "",
         ]
+        if r.get("attributes") is not None and r.get("subject") is not None:
+            answers = [f"대상 {r['subject']}"] + [f"{a['name']} {a['answer']}" for a in r["attributes"]]
+            lines += ["- " + " · ".join(answers), ""]
         if r.get("reason") or r.get("error"):
             lines += [f"> {r.get('error') or r['reason']}", ""]
         if r.get("grid"):

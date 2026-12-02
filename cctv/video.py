@@ -20,6 +20,19 @@ def video_key(video: Path) -> str:
     return video.name.split(".r13")[0].removesuffix(video.suffix)
 
 
+def camera_key(video: Path) -> str:
+    """구역 파일에 쓸 카메라 이름. 녹화기 영상은 파일 이름(CH02), MEVA는 카메라 이름(G336).
+
+    같은 카메라의 클립들이 구역 하나를 함께 쓴다. 다른 현장에서도 CH02가 오면 겹친다(그때 바꾼다).
+    """
+    if video.with_suffix(".smi").exists():
+        return video.stem
+    for part in video.name.split("."):
+        if re.fullmatch(r"G\d+", part):
+            return part
+    return video_key(video)
+
+
 def start_time(video: Path) -> datetime:
     smi = video.with_suffix(".smi")
     if smi.exists():
