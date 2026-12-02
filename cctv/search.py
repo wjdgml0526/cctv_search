@@ -9,6 +9,8 @@
    0~100 점수를 JSON으로 받고 p_match = 점수/100으로 쓴다.
 넓히기(widen): "if-none"이면 targets 클래스 후보만 먼저 판단하고, match가 하나도 없을 때만
 나머지 클래스로 넘어간다. "never"는 targets만, "always"는 처음부터 모두(이전 방식).
+구역(zone_files)을 주면 카메라마다 모델이 볼 구역을 고르고, 단계가
+고른 구역·targets → 고른 구역·그 밖 클래스 → 구역 밖·targets → 구역 밖·그 밖 클래스가 된다.
 """
 
 import json
@@ -21,6 +23,7 @@ from pathlib import Path
 
 from cctv.llm import image_part
 from cctv.track import Track
+from cctv.zones import choose_zones, track_zones, zone_tier
 
 COCO_CLASSES = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
@@ -62,7 +65,8 @@ PARSE_ATTR_EXTRA = (
     "\n- subject: what is searched for, as a short Korean noun (e.g. 사람, 차량, 고양이).\n"
     "- attributes: the conditions in the request about the subject, each a short Korean "
     "phrase keeping the request's own words (e.g. ['무거운 물건을 들고 간다'], "
-    "['흰 모자를 썼다', '남색 배낭을 멨다', '파란 자전거를 탄다']). Empty if the request "
+    "['흰 모자를 썼다', '남색 배낭을 멨다', '파란 자전거를 탄다']). Leave out places "
+    "(e.g. '쓰레기장 앞'): the crops do not show where the object is. Empty if the request "
     "names only the subject."
 )
 
@@ -205,16 +209,25 @@ def attr_text(prompt: str, query: dict) -> str:
     return f"요청: {prompt}\n대상: {query.get('subject', '물체')}\n조건:\n{conds}"
 
 
+def attr_messages(prompt: str, query: dict, grid: str) -> list[dict]:
+    return [
+        {"role": "system", "content": ATTR_SYSTEM},
+        {"role": "user", "content": [image_part(grid), {"type": "text", "text": attr_text(prompt, query)}]},
+    ]
+
+
+def attr_score(answer: dict) -> float:
+    return max(0, min(100, int(answer.get("score", 0)))) / 100
+
+
 def judge_attr(llm, grids: list[str], prompt: str, query: dict, threshold: float) -> dict:
     """창(격자)마다 대상·조건 답과 점수를 받는다. 트랙 점수는 최댓값, 답·이유는 그 창의 것."""
     scores, best = [], None
     for i, g in enumerate(grids):
-        msgs = [
-            {"role": "system", "content": ATTR_SYSTEM},
-            {"role": "user", "content": [image_part(g), {"type": "text", "text": attr_text(prompt, query)}]},
-        ]
-        a = llm.json(msgs, attr_schema(query.get("attributes", [])), max_tokens=1000)
-        p = max(0, min(100, int(a.get("score", 0)))) / 100
+        a = llm.json(
+            attr_messages(prompt, query, g), attr_schema(query.get("attributes", [])), max_tokens=1000
+        )
+        p = attr_score(a)
         scores.append(p)
         if best is None or p > best[0]:
             best = (p, a, i)
@@ -272,6 +285,72 @@ def _safe_judge(llm, grids: list[str], question: str, threshold: float, attr=Non
         return {"p_match": None, "match": None, "reason": "", "error": f"{type(e).__name__}: {e}"}
 
 
+# 후보의 성격. 어느 것부터 볼지는 모델이 프롬프트를 보고 정한다(choose_kinds). 버리지 않고 순서만 바꾼다
+KINDS = {
+    "moving": "움직인 물체(검출기가 추적함)",
+    "motion": "움직임만 잡힘. 검출기가 물체로 못 잡은 것(작거나 어둡거나 빠름)",
+    "still": "제자리에 있는 물체. 사람이 서 있는 것도 포함",
+    "parked_near_motion": "주차된 차처럼 계속 서 있는 물체인데, 그 자리에서 움직임이 있었음",
+    "parked": "계속 서 있는 물체. 주변 움직임 없음",
+    "light": "빛이 바뀐 자리(헤드라이트, 깜빡이, 센서등)",
+}
+KIND_SYSTEM = (
+    "You plan a search over candidates from CCTV footage. Candidates are grouped by kind "
+    "(kind: description). Given the user's request, order ALL kinds from the most to the "
+    "least likely to contain what the request looks for. Candidates are judged in this order. "
+    "reason: one sentence in Korean. Reply in JSON with keys order, reason."
+)
+
+
+def kind_of(t: Track) -> str:
+    if t.light:
+        return "light"
+    if t.group == 3:
+        return "motion"
+    if t.static:
+        return "parked_near_motion" if t.group == 1 else "parked"
+    return "moving" if t.moved else "still"
+
+
+def choose_kinds(llm, prompt: str, counts: dict[str, int]) -> dict:
+    """먼저 볼 종류의 순서. 모델이 빠뜨린 종류는 뒤에 붙여 아무것도 버리지 않는다."""
+    listing = "\n".join(f"- {k}: {d} ({counts.get(k, 0)}장)" for k, d in KINDS.items())
+    schema = {
+        "type": "object",
+        "properties": {
+            "order": {"type": "array", "items": {"type": "string", "enum": list(KINDS)}},
+            "reason": {"type": "string"},
+        },
+        "required": ["order", "reason"],
+        "additionalProperties": False,
+    }
+    msgs = [
+        {"role": "system", "content": KIND_SYSTEM},
+        {"role": "user", "content": f"종류:\n{listing}\n\n요청: {prompt}"},
+    ]
+    a = llm.json(msgs, schema, max_tokens=1000)
+    order = [k for k in dict.fromkeys(a.get("order", [])) if k in KINDS]
+    order += [k for k in KINDS if k not in order]
+    return {"order": order, "reason": str(a.get("reason", "")).strip()}
+
+
+def plan_items(
+    tracks: list[Track], query: dict, kinds: list[str], zones: dict, zone_files: dict, camera_of: dict
+) -> list[list]:
+    """볼 순서대로 [트랙 id, 격자, 단계]. 단계 = (구역, 대상인지), 단계 안에서는 종류 순서."""
+    tier = {}
+    for t in tracks:
+        cam = camera_of.get(video_of(t.id))
+        tier[t.id] = zone_tier(t.boxes, zone_files[cam], zones[cam]) if cam in zone_files else 1
+    cands = order_candidates(tracks, query["targets"])
+    cands.sort(
+        key=lambda t: (tier[t.id], t.cls not in query["targets"], kinds.index(kind_of(t)))
+    )  # 안정 정렬이라 같은 자리에서는 기존 순서를 지킨다
+    return [
+        [t.id, g, tier[t.id] * 2 + (t.cls not in query["targets"])] for t in cands for g in grids_of(t)
+    ]
+
+
 def _take(cands: list[Track], room: int | None) -> tuple[list[tuple[Track, list[str]]], int]:
     """순서대로 격자를 room장까지 고른다(None이면 모두). [(트랙, 격자들)]과 쓴 장 수."""
     chosen, used = [], 0
@@ -297,10 +376,14 @@ def search(
     on_result: Callable[[dict], None] | None = None,
     widen: str = "if-none",
     judge_mode: str = "yesno",
+    zone_files: dict[str, dict] | None = None,
+    camera_of: dict[str, str] | None = None,
 ) -> dict:
     """budget: 점수를 매길 격자(창) 수(0이면 모두). 트랙의 창은 순서대로 이어서 본다.
     widen: "if-none"(targets 먼저, match가 없을 때만 나머지) / "never"(targets만) / "always"(모두).
     judge_mode: "yesno"(첫 토큰 확률) / "attr"(대상·조건 답과 0~100 점수, logprobs 없는 모델용).
+    zone_files: 카메라 → 구역 파일, camera_of: 영상(video_key) → 카메라. 구역 파일이 없는
+    카메라의 트랙과 모델이 "전부"를 고른 카메라의 트랙은 구역 안으로 본다.
     on_result: 트랙 하나의 판단이 끝날 때마다 부른다."""
     if widen not in ("if-none", "never", "always"):
         raise ValueError(f"widen: {widen}")
@@ -308,12 +391,35 @@ def search(
     usage0 = dict(getattr(llm, "usage", {}))
     query = parse_prompt(llm, prompt, zones, attrs=attr_mode)
     cands = order_candidates(tracks, query["targets"])
+    zone_files, camera_of = zone_files or {}, camera_of or {}
+    chosen_zones = {cam: choose_zones(llm, prompt, zf) for cam, zf in zone_files.items()}
+    track_zone: dict[str, list[str]] = {}
+    in_zone: dict[str, bool] = {}
+    for t in cands:
+        cam = camera_of.get(video_of(t.id))
+        if cam not in zone_files:
+            in_zone[t.id] = True
+            continue
+        zs = track_zones(t.boxes, zone_files[cam])
+        track_zone[t.id] = sorted(zs)
+        in_zone[t.id] = chosen_zones[cam]["all"] or bool(zs & set(chosen_zones[cam]["zones"]))
+
+    def is_target(t: Track) -> bool:
+        return t.cls in query["targets"]
+
     if widen == "always":
         stages = [cands]
     else:
-        stages = [[t for t in cands if t.cls in query["targets"]]]
-        if widen == "if-none":
-            stages.append([t for t in cands if t.cls not in query["targets"]])
+        stages = [
+            [t for t in cands if in_zone[t.id] and is_target(t)],
+            [t for t in cands if in_zone[t.id] and not is_target(t)],
+            [t for t in cands if not in_zone[t.id] and is_target(t)],
+            [t for t in cands if not in_zone[t.id] and not is_target(t)],
+        ]
+        if widen == "never":
+            stages = stages[:1]
+        elif not zone_files:  # 구역이 없으면 targets → 그 밖 두 단계(이전과 같다)
+            stages = [stages[0], stages[1]]
 
     def run(item: tuple[Track, list[str]], stage: int) -> dict:
         t, gs = item
@@ -325,6 +431,8 @@ def search(
             "light": t.light,
             "target": t.cls in query["targets"],
             "stage": stage,
+            "zones": track_zone.get(t.id),
+            "in_zone": in_zone[t.id],
             "start_ms": t.start_ms,
             "end_ms": t.end_ms,
             "grid": gs[0],
@@ -339,7 +447,9 @@ def search(
     judged: set[str] = set()
     used = 0
     for i, stage in enumerate(stages, 1):
-        if i > 1 and any(r["match"] for r in results):
+        if not stage:
+            continue
+        if results and any(r["match"] for r in results):
             break  # 앞 단계에서 찾았으면 넓히지 않는다
         room = budget - used if budget else None
         if room is not None and room <= 0:
@@ -359,6 +469,7 @@ def search(
         "model": llm.model,
         "judge_mode": judge_mode,
         "widen": widen,
+        "zones_chosen": chosen_zones,
         "stages": max((r["stage"] for r in results), default=0),
         "budget": budget,
         "threshold": threshold,

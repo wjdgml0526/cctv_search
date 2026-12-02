@@ -300,3 +300,126 @@ def build_zones(llm, camera: str, videos: list[Path], out_dir: Path, p: ZonePara
 
 def load_zones(path: Path) -> dict:
     return json.loads(path.read_text())
+
+
+# ---------- 검색에서 쓰기 ----------
+
+
+def box_cells(box: tuple[float, float, float, float], size: tuple[int, int], p: ZoneParams) -> set[str]:
+    """박스(x1, y1, x2, y2)와 조금이라도 겹치는 칸들. 큰 물체는 여유가 크고 먼 물체는 작다(방법 2-2)."""
+    w, h = size
+    x1, y1, x2, y2 = box
+    c1 = max(0, min(p.cols - 1, int(x1 * p.cols // w)))
+    c2 = max(0, min(p.cols - 1, int((x2 - 1e-6) * p.cols // w)))
+    r1 = max(0, min(p.rows - 1, int(y1 * p.rows // h)))
+    r2 = max(0, min(p.rows - 1, int((y2 - 1e-6) * p.rows // h)))
+    return {f"{chr(65 + r)}{c + 1}" for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)}
+
+
+def track_zones(boxes, zone_file: dict) -> set[str]:
+    """트랙 박스 기록 [(ms, x1, y1, x2, y2)] 중 하나라도 겹친 칸이 속한 구역 이름들."""
+    cols, rows = zone_file["grid"]
+    p = ZoneParams(cols=cols, rows=rows)
+    size = tuple(zone_file["frame_size"])
+    cells: set[str] = set()
+    for _, *b in boxes:
+        cells |= box_cells(b, size, p)
+    return {z["name"] for z in zone_file["zones"] if cells & set(z["cells"])}
+
+
+CHOOSE_SYSTEM = (
+    "You help search a fixed CCTV camera's footage. The camera view is divided into named "
+    "zones (name: description). Given the user's request, choose every zone where the thing "
+    "the request looks for would be VISIBLE on screen. Include not only where the event "
+    "itself happens but also the paths people or vehicles would use to get there and leave, "
+    "because the event itself may not be captured. Choose several zones when in doubt. "
+    "If the request does not depend on a place (it could be seen anywhere on screen), "
+    "set all to true. place_matters: true if the request depends on a place. "
+    "confident: false if you are not sure which zones the place in the request means. "
+    "reason: one sentence in Korean. "
+    "Reply in JSON with keys zones, all, place_matters, confident, reason."
+)
+
+
+def choose_zones(llm, prompt: str, zone_file: dict) -> dict:
+    """요청의 대상이 화면에 보일 구역을 고른다. {"zones", "all", "reason", "unsure"}.
+
+    unsure: 장소가 중요한데 확신이 없거나 "전부"를 골라서 사람에게 물어야 하는 경우.
+    """
+    names = [z["name"] for z in zone_file["zones"]]
+    listing = "\n".join(f"- {z['name']}: {z['desc']}" for z in zone_file["zones"])
+    schema = {
+        "type": "object",
+        "properties": {
+            "zones": {"type": "array", "items": {"type": "string", "enum": names}},
+            "all": {"type": "boolean"},
+            "place_matters": {"type": "boolean"},
+            "confident": {"type": "boolean"},
+            "reason": {"type": "string"},
+        },
+        "required": ["zones", "all", "place_matters", "confident", "reason"],
+        "additionalProperties": False,
+    }
+    msgs = [
+        {"role": "system", "content": CHOOSE_SYSTEM},
+        {"role": "user", "content": f"구역:\n{listing}\n\n요청: {prompt}"},
+    ]
+    a = llm.json(msgs, schema, max_tokens=1000)
+    chosen = [n for n in dict.fromkeys(a.get("zones", [])) if n in names]
+    every = bool(a.get("all")) or not chosen
+    unsure = bool(a.get("place_matters")) and (every or not a.get("confident", True))
+    return {
+        "zones": names if every else chosen,
+        "all": every,
+        "reason": str(a.get("reason", "")).strip(),
+        "unsure": unsure,
+    }
+
+
+def confirm_zones(choice: dict, camera: str, prompt: str, zone_file: dict, zones_dir: Path, ask) -> dict:
+    """헷갈린 선택(unsure)만 사람에게 묻는다. 사람이 고르면 by="human"."""
+    if not choice["unsure"]:
+        return {**choice, "by": "model"}
+    names = [z["name"] for z in zone_file["zones"]]
+    default = [names.index(n) for n in choice["zones"]]
+    text = (
+        f"[{camera}] 어느 구역을 볼까요? 요청: {prompt}\n"
+        f"모델이 고른 구역: {', '.join(choice['zones'])} ({choice['reason']})\n"
+        f"확인 이미지: {zones_dir / f'{camera}_overlay.jpg'}"
+    )
+    picked = [names[i] for i in ask(text, names, multi=True, default=default)]
+    return {**choice, "zones": picked, "all": len(picked) == len(names), "by": "human"}
+
+
+def zone_tier(boxes, zone_file: dict, choice: dict) -> int:
+    """0: 사람이 고른 구역들이 모두 겹친 칸에 닿음, 1: 고른 구역에 닿음, 2: 구역 밖."""
+    cols, rows = zone_file["grid"]
+    p = ZoneParams(cols=cols, rows=rows)
+    hit: set[str] = set()
+    for _, *b in boxes:
+        hit |= box_cells(b, tuple(zone_file["frame_size"]), p)
+    if choice["all"]:
+        return 1
+    cells = [set(z["cells"]) for z in zone_file["zones"] if z["name"] in choice["zones"]]
+    if choice.get("by") == "human" and len(cells) > 1 and hit & set.intersection(*cells):
+        return 0
+    return 1 if any(hit & c for c in cells) else 2
+
+
+def load_zone_maps(zones_dir: Path, video_keys: set[str]) -> tuple[dict[str, str], dict[str, dict]]:
+    """영상 → 카메라, 카메라 → 구역 파일. 카메라는 cache/motion/<영상>.json의 원본 경로로 정한다
+    (현장 영상은 영상 이름 000000만으로 카메라 CH02를 알 수 없다). 구역 파일이 없는 카메라는 뺀다."""
+    from cctv.video import camera_key
+
+    camera_of: dict[str, str] = {}
+    files: dict[str, dict] = {}
+    for key in video_keys:
+        motion = Path("cache/motion") / f"{key}.json"
+        if not motion.exists():
+            continue
+        cam = camera_key(Path(json.loads(motion.read_text())["source"]))
+        zf = zones_dir / f"{cam}.json"
+        if zf.exists():
+            camera_of[key] = cam
+            files.setdefault(cam, load_zones(zf))
+    return camera_of, files

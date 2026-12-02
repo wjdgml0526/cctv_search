@@ -91,7 +91,8 @@ class LLM:
         try:
             return self.client.chat.completions.create(model=self.model, **{key: max_tokens}, **self.sampling, **kw)
         except BadRequestError as e:
-            if "temperature" not in str(e) or not self.sampling:
+            # 여러 스레드가 동시에 거부당할 수 있어, 이미 비웠더라도 다시 보낸다
+            if "temperature" not in str(e):
                 raise
             self.sampling = {}
             return self.client.chat.completions.create(model=self.model, **{key: max_tokens}, **kw)
