@@ -126,11 +126,14 @@ class BatchRun:
     def save(self):
         save_state(self.path, self.state)
 
-    def submit(self, idx: list[int], resend: bool = False) -> None:
-        """보내기 전에 표시를 남긴다. 보내는 중에 꺼지면 이 표시로 이미 보낸 Batch를 찾는다."""
+    def submit(self, idx: list[int], resend: bool = False, key: str | None = None) -> None:
+        """보내기 전에 표시를 남긴다. 보내는 중에 꺼지면 이 표시로 이미 보낸 Batch를 찾는다.
+        key: 에이전트가 같은 묶음을 두 번 보내지 않으려고 붙이는 이름표."""
         c = {"idx": idx, "token": f"{self.path.stem}-{len(self.state['chunks'])}"[-64:], "batch_id": None, "status": "submitting"}
         if resend:
             c["resend"] = True
+        if key:
+            c["key"] = key
         self.state["chunks"].append(c)
         self.save()
         self._create(c)

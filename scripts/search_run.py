@@ -62,8 +62,52 @@ def run_batch(state_path: Path, tracks, md_top: int) -> None:
           f"Batch 입력 {u['prompt_tokens']:,}·출력 {u['completion_tokens']:,}토큰 → {out.with_suffix('.md')}", flush=True)
 
 
+def run_agent_search(state_path: Path, tracks, md_top: int) -> None:
+    from openai import OpenAI
+
+    from cctv.agent import AgentSearch, Finder, make_chat, run_agent
+    from cctv.ask import ask
+    from cctv.batch import BatchRun, writer
+
+    state = json.loads(state_path.read_text())
+    base = str(state_path).removesuffix(".batch.json")
+    out, zones_dir = Path(base + ".json"), Path(state["zones_dir"] or ".")
+    zone_files, camera_of = {}, {}
+    if state["zones_dir"]:
+        from cctv.search import video_of
+        from cctv.zones import load_zone_maps
+
+        camera_of, zone_files = load_zone_maps(zones_dir, {video_of(t.id) for t in tracks})
+    search_ = AgentSearch(
+        make_chat(state["model"]), LLM(OPENAI, state["model"]), Finder(tracks, zone_files, camera_of),
+        BatchRun(OpenAI(), state, state_path, ask, limit=state["limit"]), writer(tracks, out, md_top), zones_dir,
+    )
+    st = run_agent(search_, Path(base + ".sqlite"), ask)
+    p, b = st["usage"]["plan"], st["usage"]["batch"]
+    print(f"[{st['prompt']}] 끝: {st['status']}, {len(st['answers'])}장 판단, 에이전트 호출 {p['calls']}회 "
+          f"(입력 {p['prompt_tokens']:,}·출력 {p['completion_tokens']:,}토큰), "
+          f"Batch 입력 {b['prompt_tokens']:,}·출력 {b['completion_tokens']:,}토큰 → {out.with_suffix('.md')}", flush=True)
+
+
+def start_agent(args, tracks) -> None:
+    from cctv.agent import new_state
+    from cctv.batch import save_state
+
+    for prompt in args.prompt:
+        state = new_state(prompt, args.model, args.threshold)
+        state |= {"tracks_files": [str(f) for f in args.tracks], "limit": args.limit,
+                  "zones_dir": str(args.zones) if args.zones else None}
+        path = Path(str(result_path(prompt, Path("outputs/agent")).with_suffix("")) + ".batch.json")
+        save_state(path, state)
+        print(f"[{prompt}] 상태 {path}", flush=True)
+        run_agent_search(path, tracks, args.md_top)
+
+
 def resume_batch(state_path: Path, md_top: int) -> None:
-    files = json.loads(state_path.read_text())["tracks_files"]
+    state = json.loads(state_path.read_text())
+    files = state["tracks_files"]
+    if state.get("agent"):
+        return run_agent_search(state_path, [t for f in files for t in load_tracks(Path(f))], md_top)
     run_batch(state_path, [t for f in files for t in load_tracks(Path(f))], md_top)
 
 
@@ -99,6 +143,7 @@ def main() -> None:
     ap.add_argument("--batch", action="store_true", help="OpenAI Batch API로 300장씩 판단한다(--model 필요)")
     ap.add_argument("--limit", type=int, default=0, help="--batch: 모두 합쳐 이 장수까지만(0이면 제한 없음)")
     ap.add_argument("--resume", type=Path, help="--batch: 상태 파일(.batch.json)에서 이어 하기")
+    ap.add_argument("--agent", action="store_true", help="에이전트가 툴로 후보를 골라 Batch로 판단한다(--model 필요)")
     ap.add_argument("--action-length", action="store_true",
                     help="--batch: 모델이 답한 행동 길이에 맞춰 격자 사진을 새로 만든다")
     ap.add_argument("--workers", type=int, default=8)
@@ -114,12 +159,16 @@ def main() -> None:
         return resume_batch(args.resume, args.md_top)
     if not args.prompt or not args.tracks:
         ap.error("prompt와 --tracks가 필요하다(--resume이 아니면)")
+    if args.agent and (not args.model or args.batch or args.action_length):
+        ap.error("--agent에는 --model이 필요하고, --batch·--action-length와 함께 쓰지 않는다")
     if args.action_length and not args.batch:
         ap.error("--action-length는 --batch와 함께 쓴다")
     if args.batch and not args.model:
         ap.error("--batch에는 --model이 필요하다")
 
     tracks = [t for f in args.tracks for t in load_tracks(f)]
+    if args.agent:
+        return start_agent(args, tracks)
     llm = LLM(OPENAI, args.model) if args.model else LLM()
     zone_files, camera_of = {}, {}
     if args.zones:

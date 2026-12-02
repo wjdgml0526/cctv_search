@@ -387,6 +387,12 @@ def confirm_zones(choice: dict, camera: str, prompt: str, zone_file: dict, zones
     """헷갈린 선택(unsure)만 사람에게 묻는다. 사람이 고르면 by="human"."""
     if not choice["unsure"]:
         return {**choice, "by": "model"}
+    q = zone_question(choice, camera, prompt, zone_file, zones_dir)
+    return zones_by_human(choice, zone_file, ask(q["text"], q["options"], multi=q["multi"], default=q["default"]))
+
+
+def zone_question(choice: dict, camera: str, prompt: str, zone_file: dict, zones_dir: Path) -> dict:
+    """사람에게 물을 글과 선택지."""
     names = [z["name"] for z in zone_file["zones"]]
     default = [names.index(n) for n in choice["zones"]]
     text = (
@@ -394,7 +400,12 @@ def confirm_zones(choice: dict, camera: str, prompt: str, zone_file: dict, zones
         f"모델이 고른 구역: {', '.join(choice['zones'])} ({choice['reason']})\n"
         f"확인 이미지: {zones_dir / f'{camera}_overlay.jpg'}"
     )
-    picked = [names[i] for i in ask(text, names, multi=True, default=default)]
+    return {"text": text, "options": names, "multi": True, "default": default}
+
+
+def zones_by_human(choice: dict, zone_file: dict, answer: list[int]) -> dict:
+    names = [z["name"] for z in zone_file["zones"]]
+    picked = [names[i] for i in answer]
     path = [n for n in choice.get("path", []) if n not in picked]
     return {**choice, "zones": picked, "path": path, "all": len(picked) == len(names), "by": "human"}
 

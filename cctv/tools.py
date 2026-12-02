@@ -1,0 +1,168 @@
+"""에이전트가 부르는, 후보를 찾는 툴. 이미 만든 캐시만 조회해서 돈이 들지 않는다.
+
+후보 하나는 사진 한 장(트랙 id, 그 트랙의 몇 번째 격자)이다. 툴은 장수와 번호만 돌려주고,
+번호가 가리키는 후보는 부른 툴과 인자(defs)로 다시 구할 수 있어 중간에 꺼져도 이어진다.
+"""
+
+from bisect import bisect_left
+from collections import Counter
+from pathlib import Path
+
+from cctv.search import COCO_CLASSES, grids_of, order_candidates, video_of
+from cctv.sweep import load_sweep
+from cctv.track import Track
+from cctv.zones import zone_tier
+
+NEAR_EXPAND = 1.2  # 박스를 이만큼 넓혀 겹치면 "옆"
+NEAR_MS = 600.0  # 훑기(0.5초 간격)에서 시각이 이보다 먼 검출은 보지 않는다
+Photo = tuple[str, int]
+
+
+def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
+    params = {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": params}}
+
+
+_STRS = {"type": "array", "items": {"type": "string"}}
+_CLASSES = {"type": "array", "items": {"type": "string", "enum": COCO_CLASSES}}
+TOOLS = [
+    _fn(
+        "find_objects",
+        "Find objects the detector (YOLO, COCO classes) saw. near: keep only photos where the object "
+        "touches a detected object of these classes. moving: whether the object's track moved.",
+        {"classes": _CLASSES, "near": _CLASSES, "moving": {"type": "string", "enum": ["moving", "still", "any"]}},
+        ["classes"],
+    ),
+    _fn(
+        "find_motion",
+        "Find background-difference candidates, including things the detector missed. "
+        "motion: real movement. light: only brightness changed. any: both.",
+        {"kind": {"type": "string", "enum": ["motion", "light", "any"]}},
+        ["kind"],
+    ),
+    _fn(
+        "find_in_zone",
+        "Keep only the candidates in the zones the request is about. main: where the event itself "
+        "happens. path: only the zones used to get there and leave. The zones are chosen for you.",
+        {"candidates": {"type": "string"}, "part": {"type": "string", "enum": ["main", "path"]}},
+        ["candidates", "part"],
+    ),
+    _fn(
+        "judge",
+        "Send the photos of these candidates (ids are merged) to the paid vision model. Photos already "
+        "sent are skipped. subject: what is searched for, a short Korean noun. attributes: the conditions "
+        "in the request about the subject, short Korean phrases keeping the request's own words; leave "
+        "out places. subject and attributes of the first judge call are used for the whole search.",
+        {"candidates": _STRS, "subject": {"type": "string"}, "attributes": _STRS, "reason": {"type": "string"}},
+        ["candidates", "subject", "attributes", "reason"],
+    ),
+    _fn(
+        "ask_user",
+        "Ask the user a question in Korean with at least two options when something essential is unclear.",
+        {"question": {"type": "string"}, "options": _STRS},
+        ["question", "options"],
+    ),
+]
+
+
+class Finder:
+    """defs: 후보 번호 → {"tool", "args"}. zones: 카메라 → 정해진 구역(choose_zones·confirm_zones 결과)."""
+
+    def __init__(self, tracks: list[Track], zone_files=None, camera_of=None, sweep_dir=Path("cache/sweep")):
+        self.tracks = {t.id: t for t in tracks if grids_of(t)}
+        self.photos: set[Photo] = {(t.id, i) for t in self.tracks.values() for i in range(len(grids_of(t)))}
+        self.zone_files, self.camera_of, self.sweep_dir = zone_files or {}, camera_of or {}, sweep_dir
+        self._sweep: dict[str, tuple[list[float], list]] = {}
+
+    def grid(self, p: Photo) -> str:
+        return grids_of(self.tracks[p[0]])[p[1]]
+
+    def ordered(self, photos: set[Photo]) -> list[Photo]:
+        by: dict[str, list[int]] = {}
+        for tid, i in photos:
+            by.setdefault(tid, []).append(i)
+        return [(t.id, i) for t in order_candidates([self.tracks[k] for k in by], []) for i in sorted(by[t.id])]
+
+    def summary(self) -> str:
+        cl = Counter(self.tracks[tid].cls or "(detector missed)" for tid, _ in self.photos)
+        zones = "\n".join(
+            f"- {cam}: {', '.join(z['name'] for z in zf['zones'])}" for cam, zf in self.zone_files.items()
+        )
+        return (
+            f"{len({video_of(t) for t in self.tracks})} videos, {len(self.photos)} photos.\n"
+            f"Photos by class: {dict(cl.most_common(20))}\nZones per camera:\n{zones or '(none)'}"
+        )
+
+    def cameras(self, photos: set[Photo]) -> list[str]:
+        """구역을 정해야 하는 카메라들."""
+        cams = {self.camera_of.get(video_of(tid)) for tid, _ in photos}
+        return sorted(c for c in cams if c in self.zone_files)
+
+    def resolve(self, cid: str, defs: dict, zones: dict) -> set[Photo]:
+        if cid not in defs:
+            raise ValueError(f"없는 후보 번호: {cid}")
+        return self.find(defs[cid]["tool"], defs[cid]["args"], defs, zones)
+
+    def find(self, tool: str, args: dict, defs: dict, zones: dict) -> set[Photo]:
+        if tool == "find_objects":
+            return self._objects(args["classes"], args.get("near") or [], args.get("moving") or "any")
+        if tool == "find_motion":
+            kind = args["kind"]
+            if kind not in ("motion", "light", "any"):
+                raise ValueError(f"kind: {kind}")
+            ts = self.tracks
+            return {
+                p for p in self.photos
+                if ts[p[0]].group == 3 and (kind == "any" or ts[p[0]].light == (kind == "light"))
+            }
+        if tool == "find_in_zone":
+            if not self.zone_files:
+                raise ValueError("이 검색에는 구역이 없다")
+            if args["part"] not in ("main", "path"):
+                raise ValueError(f"part: {args['part']}")
+            base = self.resolve(args["candidates"], defs, zones)
+            keep = {tid: self._in_part(self.tracks[tid], args["part"], zones) for tid in {t for t, _ in base}}
+            return {p for p in base if keep[p[0]]}
+        raise ValueError(f"없는 툴: {tool}")
+
+    def _in_part(self, t: Track, part: str, zones: dict) -> bool:
+        cam = self.camera_of.get(video_of(t.id))
+        if cam not in self.zone_files:  # 구역 파일이 없는 카메라는 구역 안으로 본다
+            return part == "main"
+        tier = zone_tier(t.boxes, self.zone_files[cam], zones[cam])
+        return tier <= 1 if part == "main" else tier == 2
+
+    def _objects(self, classes: list[str], near: list[str], moving: str) -> set[Photo]:
+        unknown = [c for c in [*classes, *near] if c not in COCO_CLASSES]
+        if unknown:
+            raise ValueError(f"없는 클래스: {unknown}")
+        out = {p for p in self.photos if self.tracks[p[0]].cls in classes}
+        if moving in ("moving", "still"):
+            out = {p for p in out if self.tracks[p[0]].moved == (moving == "moving")}
+        return {p for p in out if self._near(p, set(near))} if near else out
+
+    def _near(self, p: Photo, classes: set[str]) -> bool:
+        t = self.tracks[p[0]]
+        s, e = t.windows[p[1]] if p[1] < len(t.windows) else (t.start_ms, t.end_ms)
+        times, dets = self._samples(video_of(t.id))
+        for ms, x1, y1, x2, y2 in t.boxes:
+            if not s <= ms <= e:
+                continue
+            dx, dy = (x2 - x1) * (NEAR_EXPAND - 1) / 2, (y2 - y1) * (NEAR_EXPAND - 1) / 2
+            k = bisect_left(times, ms)
+            for j in (k - 1, k):
+                if not 0 <= j < len(times) or abs(times[j] - ms) > NEAR_MS:
+                    continue
+                for d in dets[j]:
+                    if d[0] not in classes:
+                        continue
+                    same = d[0] == t.cls and max(abs(d[2] - x1), abs(d[3] - y1), abs(d[4] - x2), abs(d[5] - y2)) < 8
+                    if not same and min(x2 + dx, d[4]) > max(x1 - dx, d[2]) and min(y2 + dy, d[5]) > max(y1 - dy, d[3]):
+                        return True
+        return False
+
+    def _samples(self, video: str) -> tuple[list[float], list]:
+        if video not in self._sweep:
+            rows = load_sweep(self.sweep_dir / f"{video}.json")
+            self._sweep[video] = ([ms for ms, _ in rows], [d for _, d in rows])
+        return self._sweep[video]
