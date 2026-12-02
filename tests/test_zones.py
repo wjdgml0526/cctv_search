@@ -127,25 +127,25 @@ class ChooseLLM:
         self.answer = answer
 
     def json(self, messages, schema, max_tokens=300):
-        assert schema["properties"]["zones"]["items"]["enum"] == ["통로", "주차 칸"]
+        assert schema["properties"]["main"]["items"]["enum"] == ["통로", "주차 칸"]
         return self.answer
 
 
 def test_choose_zones_drops_unknown_and_falls_back_to_all():
     from cctv.zones import choose_zones
 
-    r = choose_zones(ChooseLLM({"zones": ["주차 칸", "없는 곳"], "all": False, "reason": " r "}), "q", ZF)
-    assert r == {"zones": ["주차 칸"], "all": False, "reason": "r", "unsure": False}
+    r = choose_zones(ChooseLLM({"main": ["주차 칸", "없는 곳"], "path": ["통로", "주차 칸"], "all": False, "reason": " r "}), "q", ZF)
+    assert r == {"zones": ["주차 칸"], "path": ["통로"], "all": False, "reason": "r", "unsure": False}
     # 아무것도 못 고르면 전부 본다
-    r = choose_zones(ChooseLLM({"zones": [], "all": False, "reason": ""}), "q", ZF)
-    assert r["all"] and r["zones"] == ["통로", "주차 칸"]
+    r = choose_zones(ChooseLLM({"main": [], "path": ["통로"], "all": False, "reason": ""}), "q", ZF)
+    assert r["all"] and r["zones"] == ["통로", "주차 칸"] and r["path"] == []
 
 
 def test_choose_zones_unsure_only_when_place_matters():
     from cctv.zones import choose_zones
 
     def c(**k):
-        return choose_zones(ChooseLLM({"zones": ["통로"], "all": False, "reason": "", **k}), "q", ZF)["unsure"]
+        return choose_zones(ChooseLLM({"main": ["통로"], "path": [], "all": False, "reason": "", **k}), "q", ZF)["unsure"]
 
     assert c(place_matters=True, confident=False)
     assert c(place_matters=True, confident=True, all=True)  # 장소가 중요한데 전부를 골랐다
@@ -159,8 +159,8 @@ def test_confirm_zones_asks_only_when_unsure():
     base = {"zones": ["통로"], "all": False, "reason": "", "unsure": False}
     r = confirm_zones(base, "CAM", "q", ZF, Path("z"), lambda *a, **k: pytest.fail("물으면 안 된다"))
     assert r["by"] == "model"
-    r = confirm_zones({**base, "unsure": True}, "CAM", "q", ZF, Path("z"), lambda *a, **k: [1])
-    assert r["zones"] == ["주차 칸"] and r["by"] == "human" and not r["all"]
+    r = confirm_zones({**base, "path": ["주차 칸"], "unsure": True}, "CAM", "q", ZF, Path("z"), lambda *a, **k: [1])
+    assert r["zones"] == ["주차 칸"] and r["by"] == "human" and not r["all"] and r["path"] == []
 
 
 def test_zone_tier_overlap_first_only_for_human():
@@ -169,6 +169,9 @@ def test_zone_tier_overlap_first_only_for_human():
     zf = {**ZF, "zones": [{"name": "a", "desc": "", "cells": ["A1", "A2"]}, {"name": "b", "desc": "", "cells": ["A2", "A3"]}]}
     both, one, out = [(0, 250, 10, 300, 50)], [(0, 10, 10, 50, 50)], [(0, 1800, 1000, 1900, 1070)]
     h = {"zones": ["a", "b"], "all": False, "by": "human"}
-    assert [zone_tier(x, zf, h) for x in (both, one, out)] == [0, 1, 2]
+    assert [zone_tier(x, zf, h) for x in (both, one, out)] == [0, 1, 3]
     assert zone_tier(both, zf, {**h, "by": "model"}) == 1
     assert zone_tier(out, zf, {**h, "all": True}) == 1
+    p = {"zones": ["a"], "path": ["b"], "all": False, "by": "model"}
+    b_only = [(0, 490, 10, 560, 50)]
+    assert [zone_tier(x, zf, p) for x in (one, b_only, out)] == [1, 2, 3]

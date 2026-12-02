@@ -246,8 +246,8 @@ def test_llm_counts_usage_from_responses():
 
 class ZoneLLM(FakeLLM):
     def json(self, messages, schema, max_tokens=300):
-        if "zones" in schema["properties"] and "all" in schema["properties"]:
-            return {"zones": ["주차 칸"], "all": False, "reason": "차"}
+        if "main" in schema["properties"] and "all" in schema["properties"]:
+            return {"main": ["주차 칸"], "path": [], "all": False, "reason": "차"}
         return super().json(messages, schema, max_tokens)
 
 
@@ -274,8 +274,8 @@ def test_search_zone_stages_in_zone_first_then_widen(tmp_path):
     d = _t("w-000-1", "person", grid=no)  # 구역 파일이 없는 카메라: 구역 안으로 본다
     res = search(ZoneLLM(), "사람", [a, b, c, d], workers=1, zone_files={"CAM": ZF}, camera_of={"v": "CAM"})
     stage = {r["track_id"]: r["stage"] for r in res["results"]}
-    # 고른 구역·targets(a, d) → 고른 구역·그 밖(b) → 구역 밖·targets(c, 여기서 찾음)
-    assert stage == {"v-000-1": 1, "w-000-1": 1, "v-000-2": 2, "v-000-3": 3}
+    # 고른 구역·targets(a, d) → 고른 구역·그 밖(b) → (오가는 길 3·4단계는 비어 있음) → 구역 밖·targets(c, 여기서 찾음)
+    assert stage == {"v-000-1": 1, "w-000-1": 1, "v-000-2": 2, "v-000-3": 5}
     assert res["zones_chosen"]["CAM"]["zones"] == ["주차 칸"]
     byid = {r["track_id"]: r for r in res["results"]}
     assert byid["v-000-3"]["zones"] == ["통로"] and not byid["v-000-3"]["in_zone"]

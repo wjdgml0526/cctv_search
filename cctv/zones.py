@@ -329,35 +329,40 @@ def track_zones(boxes, zone_file: dict) -> set[str]:
 
 CHOOSE_SYSTEM = (
     "You help search a fixed CCTV camera's footage. The camera view is divided into named "
-    "zones (name: description). Given the user's request, choose every zone where the thing "
-    "the request looks for would be VISIBLE on screen. Include not only where the event "
-    "itself happens but also the paths people or vehicles would use to get there and leave, "
-    "because the event itself may not be captured. Choose several zones when in doubt. "
+    "zones (name: description). Given the user's request, sort the zones into two groups. "
+    "main: zones where the event in the request itself happens. Choose as few as the request "
+    "allows. path: zones people or vehicles would use to get there and leave, where the thing "
+    "might still be visible because the event itself may not be captured. "
+    "A zone is in at most one group. Leave out zones that are in neither. "
     "If the request does not depend on a place (it could be seen anywhere on screen), "
     "set all to true. place_matters: true if the request depends on a place. "
-    "confident: false if you are not sure which zones the place in the request means. "
-    "reason: one sentence in Korean. "
-    "Reply in JSON with keys zones, all, place_matters, confident, reason."
+    "confident: false if you are not sure which zones the place in the request means, or if "
+    "no zone fits it. reason: one sentence in Korean. "
+    "Reply in JSON with keys main, path, all, place_matters, confident, reason."
 )
 
 
 def choose_zones(llm, prompt: str, zone_file: dict) -> dict:
-    """요청의 대상이 화면에 보일 구역을 고른다. {"zones", "all", "reason", "unsure"}.
+    """사건이 난 구역(zones)과 오가는 길(path)을 고른다. {"zones", "path", "all", "reason", "unsure"}.
 
-    unsure: 장소가 중요한데 확신이 없거나 "전부"를 골라서 사람에게 물어야 하는 경우.
+    zones를 먼저 보고 path는 그다음에 본다. 길까지 한 번에 고르게 하면 거의 모든 구역을 골라
+    줄지 않았다(2026-12-02 MEVA). unsure: 장소가 중요한데 확신이 없거나 "전부"를 골라서
+    사람에게 물어야 하는 경우.
     """
     names = [z["name"] for z in zone_file["zones"]]
     listing = "\n".join(f"- {z['name']}: {z['desc']}" for z in zone_file["zones"])
+    arr = {"type": "array", "items": {"type": "string", "enum": names}}
     schema = {
         "type": "object",
         "properties": {
-            "zones": {"type": "array", "items": {"type": "string", "enum": names}},
+            "main": arr,
+            "path": arr,
             "all": {"type": "boolean"},
             "place_matters": {"type": "boolean"},
             "confident": {"type": "boolean"},
             "reason": {"type": "string"},
         },
-        "required": ["zones", "all", "place_matters", "confident", "reason"],
+        "required": ["main", "path", "all", "place_matters", "confident", "reason"],
         "additionalProperties": False,
     }
     msgs = [
@@ -365,11 +370,13 @@ def choose_zones(llm, prompt: str, zone_file: dict) -> dict:
         {"role": "user", "content": f"구역:\n{listing}\n\n요청: {prompt}"},
     ]
     a = llm.json(msgs, schema, max_tokens=1000)
-    chosen = [n for n in dict.fromkeys(a.get("zones", [])) if n in names]
+    chosen = [n for n in dict.fromkeys(a.get("main", [])) if n in names]
     every = bool(a.get("all")) or not chosen
+    path = [] if every else [n for n in dict.fromkeys(a.get("path", [])) if n in names and n not in chosen]
     unsure = bool(a.get("place_matters")) and (every or not a.get("confident", True))
     return {
         "zones": names if every else chosen,
+        "path": path,
         "all": every,
         "reason": str(a.get("reason", "")).strip(),
         "unsure": unsure,
@@ -388,11 +395,12 @@ def confirm_zones(choice: dict, camera: str, prompt: str, zone_file: dict, zones
         f"확인 이미지: {zones_dir / f'{camera}_overlay.jpg'}"
     )
     picked = [names[i] for i in ask(text, names, multi=True, default=default)]
-    return {**choice, "zones": picked, "all": len(picked) == len(names), "by": "human"}
+    path = [n for n in choice.get("path", []) if n not in picked]
+    return {**choice, "zones": picked, "path": path, "all": len(picked) == len(names), "by": "human"}
 
 
 def zone_tier(boxes, zone_file: dict, choice: dict) -> int:
-    """0: 사람이 고른 구역들이 모두 겹친 칸에 닿음, 1: 고른 구역에 닿음, 2: 구역 밖."""
+    """0: 사람이 고른 구역들이 모두 겹친 칸에 닿음, 1: 고른 구역에 닿음, 2: 오가는 길, 3: 구역 밖."""
     cols, rows = zone_file["grid"]
     p = ZoneParams(cols=cols, rows=rows)
     hit: set[str] = set()
@@ -403,7 +411,10 @@ def zone_tier(boxes, zone_file: dict, choice: dict) -> int:
     cells = [set(z["cells"]) for z in zone_file["zones"] if z["name"] in choice["zones"]]
     if choice.get("by") == "human" and len(cells) > 1 and hit & set.intersection(*cells):
         return 0
-    return 1 if any(hit & c for c in cells) else 2
+    if any(hit & c for c in cells):
+        return 1
+    path = [set(z["cells"]) for z in zone_file["zones"] if z["name"] in choice.get("path", [])]
+    return 2 if any(hit & c for c in path) else 3
 
 
 def load_zone_maps(zones_dir: Path, video_keys: set[str]) -> tuple[dict[str, str], dict[str, dict]]:

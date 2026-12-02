@@ -10,7 +10,7 @@
 넓히기(widen): "if-none"이면 targets 클래스 후보만 먼저 판단하고, match가 하나도 없을 때만
 나머지 클래스로 넘어간다. "never"는 targets만, "always"는 처음부터 모두(이전 방식).
 구역(zone_files)을 주면 카메라마다 모델이 볼 구역을 고르고, 단계가
-고른 구역·targets → 고른 구역·그 밖 클래스 → 구역 밖·targets → 구역 밖·그 밖 클래스가 된다.
+고른 구역·targets → 고른 구역·그 밖 클래스 → 오가는 길(targets → 그 밖) → 구역 밖(targets → 그 밖)이 된다.
 """
 
 import json
@@ -69,6 +69,11 @@ PARSE_ATTR_EXTRA = (
     "(e.g. '쓰레기장 앞'): the crops do not show where the object is. Empty if the request "
     "names only the subject."
 )
+PARSE_ACTION_EXTRA = (
+    "\n- action_s: how many seconds the action in the request usually takes, from its start to "
+    "its end (a quick motion may take well under 1 second). Use 0 if the request is not about "
+    "an action."
+)
 
 _GRID_INTRO = (
     "You review crops from a CCTV camera. "
@@ -83,7 +88,7 @@ SCORE_SYSTEM = _GRID_INTRO + (
 )
 
 
-def query_schema(zones: list[str], attrs: bool = False) -> dict:
+def query_schema(zones: list[str], attrs: bool = False, action: bool = False) -> dict:
     zone_items = {"type": "string", "enum": zones} if zones else {"type": "string"}
     props = {
         "targets": {
@@ -97,6 +102,8 @@ def query_schema(zones: list[str], attrs: bool = False) -> dict:
     if attrs:
         props["subject"] = {"type": "string"}
         props["attributes"] = {"type": "array", "items": {"type": "string"}}
+    if action:
+        props["action_s"] = {"type": "number"}
     return {
         "type": "object",
         "properties": props,
@@ -121,17 +128,21 @@ def validate_query(q: dict, zones: list[str]) -> dict:
     if "subject" in q:
         out["subject"] = str(q["subject"]).strip() or "물체"
         out["attributes"] = [a.strip() for a in dict.fromkeys(q.get("attributes", [])) if a.strip()]
+    if "action_s" in q:
+        out["action_s"] = q["action_s"]
     return out
 
 
-def parse_prompt(llm, prompt: str, zones: list[str] | None = None, attrs: bool = False) -> dict:
+def parse_prompt(
+    llm, prompt: str, zones: list[str] | None = None, attrs: bool = False, action: bool = False
+) -> dict:
     zones = zones or []
     system = PARSE_SYSTEM.format(
         classes=", ".join(COCO_CLASSES), zones=", ".join(zones) or "(none)"
-    ) + (PARSE_ATTR_EXTRA if attrs else "")
+    ) + (PARSE_ATTR_EXTRA if attrs else "") + (PARSE_ACTION_EXTRA if action else "")
     q = llm.json(
         [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        query_schema(zones, attrs),
+        query_schema(zones, attrs, action),
         max_tokens=1000,  # 추론 모델은 생각하는 토큰도 여기서 센다
     )
     return validate_query(q, zones)
@@ -335,9 +346,11 @@ def choose_kinds(llm, prompt: str, counts: dict[str, int]) -> dict:
 
 
 def plan_items(
-    tracks: list[Track], query: dict, kinds: list[str], zones: dict, zone_files: dict, camera_of: dict
+    tracks: list[Track], query: dict, kinds: list[str], zones: dict, zone_files: dict, camera_of: dict,
+    grids=grids_of,
 ) -> list[list]:
-    """볼 순서대로 [트랙 id, 격자, 단계]. 단계 = (구역, 대상인지), 단계 안에서는 종류 순서."""
+    """볼 순서대로 [트랙 id, 격자, 단계]. 단계 = (구역, 대상인지), 단계 안에서는 종류 순서.
+    구역은 고른 구역 → 오가는 길 → 구역 밖. grids: 트랙 → 격자 경로들."""
     tier = {}
     for t in tracks:
         cam = camera_of.get(video_of(t.id))
@@ -347,7 +360,7 @@ def plan_items(
         key=lambda t: (tier[t.id], t.cls not in query["targets"], kinds.index(kind_of(t)))
     )  # 안정 정렬이라 같은 자리에서는 기존 순서를 지킨다
     return [
-        [t.id, g, tier[t.id] * 2 + (t.cls not in query["targets"])] for t in cands for g in grids_of(t)
+        [t.id, g, tier[t.id] * 2 + (t.cls not in query["targets"])] for t in cands for g in grids(t)
     ]
 
 
@@ -395,6 +408,7 @@ def search(
     chosen_zones = {cam: choose_zones(llm, prompt, zf) for cam, zf in zone_files.items()}
     track_zone: dict[str, list[str]] = {}
     in_zone: dict[str, bool] = {}
+    on_path: dict[str, bool] = {}
     for t in cands:
         cam = camera_of.get(video_of(t.id))
         if cam not in zone_files:
@@ -403,6 +417,7 @@ def search(
         zs = track_zones(t.boxes, zone_files[cam])
         track_zone[t.id] = sorted(zs)
         in_zone[t.id] = chosen_zones[cam]["all"] or bool(zs & set(chosen_zones[cam]["zones"]))
+        on_path[t.id] = not in_zone[t.id] and bool(zs & set(chosen_zones[cam]["path"]))
 
     def is_target(t: Track) -> bool:
         return t.cls in query["targets"]
@@ -413,8 +428,10 @@ def search(
         stages = [
             [t for t in cands if in_zone[t.id] and is_target(t)],
             [t for t in cands if in_zone[t.id] and not is_target(t)],
-            [t for t in cands if not in_zone[t.id] and is_target(t)],
-            [t for t in cands if not in_zone[t.id] and not is_target(t)],
+            [t for t in cands if on_path.get(t.id) and is_target(t)],
+            [t for t in cands if on_path.get(t.id) and not is_target(t)],
+            [t for t in cands if not in_zone[t.id] and not on_path.get(t.id) and is_target(t)],
+            [t for t in cands if not in_zone[t.id] and not on_path.get(t.id) and not is_target(t)],
         ]
         if widen == "never":
             stages = stages[:1]

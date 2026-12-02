@@ -14,6 +14,7 @@ from pathlib import Path
 
 from openai import APIConnectionError, InternalServerError, RateLimitError
 
+from cctv.action import ActionGrids, Spacing, spacing_of
 from cctv.search import (
     attr_messages,
     attr_schema,
@@ -40,15 +41,18 @@ def save_state(path: Path, state: dict) -> None:
     tmp.rename(path)
 
 
-def make_plan(llm, prompt, tracks, zone_files, camera_of, zones_dir, ask, threshold=0.5) -> dict:
+def make_plan(llm, prompt, tracks, zone_files, camera_of, zones_dir, ask, threshold=0.5, action=False) -> dict:
+    """action: 프롬프트의 행동 길이로 격자 간격을 정한다. 길이를 못 받으면 미리 만든 격자를 쓴다."""
     usage0 = dict(llm.usage)
-    query = parse_prompt(llm, prompt, attrs=True)
+    query = parse_prompt(llm, prompt, attrs=True, action=action)
+    sp = spacing_of(query.get("action_s")) if action else None
+    grids = ActionGrids(tracks, sp).paths if sp else grids_of
     zones = {}
     for cam, zf in zone_files.items():
         zones[cam] = confirm_zones(choose_zones(llm, prompt, zf), cam, prompt, zf, zones_dir, ask)
     counts: dict[str, int] = {}
     for t in tracks:
-        counts[kind_of(t)] = counts.get(kind_of(t), 0) + len(grids_of(t))
+        counts[kind_of(t)] = counts.get(kind_of(t), 0) + len(grids(t))
     kinds = choose_kinds(llm, prompt, counts)
     return {
         "prompt": prompt,
@@ -58,7 +62,9 @@ def make_plan(llm, prompt, tracks, zone_files, camera_of, zones_dir, ask, thresh
         "zones_chosen": zones,
         "kinds": kinds,
         "kind_counts": counts,
-        "items": plan_items(tracks, query, kinds["order"], zones, zone_files, camera_of),
+        "items": plan_items(tracks, query, kinds["order"], zones, zone_files, camera_of, grids),
+        "gap_s": sp.gap_s if sp else None,
+        "zone_ask": True,  # 오가는 길·구역 밖으로 넘어가기 전에 묻는다
         "chunks": [],
         "answers": {},
         "denied": [],  # 사람이 "없다"고 한 번호
@@ -83,6 +89,20 @@ def next_chunk(state: dict, chunk: int, limit: int) -> list[int]:
     return out
 
 
+def prepare_of(state: dict, tracks: list[Track]):
+    """상태에 격자 간격이 있으면 보낼 격자를 만드는 함수. 예전 상태 파일은 None(격자가 이미 있다)."""
+    return ActionGrids(tracks, Spacing(state["gap_s"])).prepare if state.get("gap_s") else None
+
+
+def zone_shift(state: dict, idx: list[int]) -> str | None:
+    """다음 묶음이 고른 구역을 벗어나 처음으로 더 넓은 곳을 보면 그곳 이름."""
+    sent = [i for c in state["chunks"] if not c.get("resend") for i in c["idx"]]
+    if not state.get("zone_ask") or not sent or not idx:
+        return None
+    old, new = (state["items"][i][2] // 2 for i in (sent[-1], idx[0]))
+    return {2: "오가는 길", 3: "구역 밖"}.get(new) if new > old else None
+
+
 def request_line(state: dict, i: int) -> str:
     q = state["query"]
     body = {
@@ -98,9 +118,10 @@ def request_line(state: dict, i: int) -> str:
 
 
 class BatchRun:
-    def __init__(self, client, state: dict, path: Path, ask, log=print, poll_s=60.0, chunk=300, auto_limit=300, limit=0):
+    def __init__(self, client, state: dict, path: Path, ask, log=print, poll_s=60.0, chunk=300, auto_limit=300, limit=0, prepare=None):
         self.client, self.state, self.path, self.ask, self.log = client, state, path, ask, log
         self.poll_s, self.chunk, self.auto_limit, self.limit = poll_s, chunk, auto_limit, limit
+        self.prepare = prepare  # 보낼 격자 경로들을 받아 없는 것을 만든다
 
     def save(self):
         save_state(self.path, self.state)
@@ -115,6 +136,8 @@ class BatchRun:
         self._create(c)
 
     def _create(self, c: dict) -> None:
+        if self.prepare:
+            self.prepare([self.state["items"][i][1] for i in c["idx"]])
         data = "\n".join(request_line(self.state, i) for i in c["idx"]).encode()
         f = self.client.files.create(file=("batch.jsonl", io.BytesIO(data)), purpose="batch")
         b = self.client.batches.create(
@@ -195,6 +218,9 @@ class BatchRun:
             judged = sum(len(x["idx"]) for x in st["chunks"] if not x.get("resend"))
             rest = len(st["items"]) - judged
             after = f"다음 묶음 {len(idx)}장, 약 {len(idx) * USD_PER_GRID:.2f}달러. 남은 후보 {rest}장"
+            shift = zone_shift(st, idx)
+            if shift:
+                after += f". 여기부터는 {shift}입니다"
             hits = self.matches()
             if hits:
                 md = write(st)
@@ -204,7 +230,7 @@ class BatchRun:
                     break
                 st["denied"] += hits
                 self.save()
-            elif idx and c and judged + len(idx) > self.auto_limit:
+            elif idx and c and (shift or judged + len(idx) > self.auto_limit):
                 write(st)
                 if self.ask(f"아직 못 찾았습니다. 더 볼까요? {after}", ["더 보기", "그만"])[0] == 1:
                     st["status"] = "stopped"

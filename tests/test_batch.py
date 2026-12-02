@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from cctv import ask as ask_mod
-from cctv.batch import BatchRun, next_chunk, to_result, writer
+from cctv.batch import BatchRun, next_chunk, prepare_of, to_result, writer
 from cctv.search import choose_kinds, kind_of, plan_items
 from cctv.track import Track
 
@@ -145,3 +145,30 @@ def test_ask_background_waits_for_answer_file(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text,multi,want", [("1,3", True, [0, 2]), ("2", False, [1]), ("1 2", False, None), ("9", True, None), ("x", True, None)])
 def test_parse_numbers(text, multi, want):
     assert ask_mod.parse_numbers(text, 3, multi) == want
+
+
+def test_asks_before_path_and_outside_only_for_new_states(tmp_path):
+    run, api, asked, w, _ = _setup(tmp_path, [2, 4, 6], {}, answers=[0, 1])
+    run.state["zone_ask"] = True
+    assert run.run(w)["status"] == "stopped" and len(api.created) == 2
+    assert "오가는 길" in asked[0] and "구역 밖" in asked[1]
+    run, api, asked, w, _ = _setup(tmp_path, [2, 4, 6], {})  # 예전 상태 파일에는 표시가 없다
+    assert run.run(w)["status"] == "not_found" and not asked
+
+
+def test_match_question_is_not_followed_by_zone_question(tmp_path):
+    run, _, asked, w, _ = _setup(tmp_path, [2, 4], {"0": 80}, answers=[1])
+    run.state["zone_ask"] = True
+    assert run.run(w)["status"] == "not_found" and len(asked) == 1 and "오가는 길" in asked[0]
+
+
+def test_prepare_makes_only_the_chunk_being_sent(tmp_path):
+    run, _, _, w, ts = _setup(tmp_path, [2, 3], {})
+    made = []
+    run.prepare = made.append
+    run.run(w)
+    assert made == [[ts[0].grids[0]], [ts[1].grids[0]]]
+
+
+def test_old_state_has_no_prepare():
+    assert prepare_of({"items": []}, []) is None
