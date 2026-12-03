@@ -103,9 +103,9 @@ def zone_shift(state: dict, idx: list[int]) -> str | None:
     return {2: "오가는 길", 3: "구역 밖"}.get(new) if new > old else None
 
 
-def request_line(state: dict, i: int) -> str:
+def request_body(state: dict, i: int) -> dict:
     q = state["query"]
-    body = {
+    return {
         "model": state["model"],
         "max_completion_tokens": 1000,
         "messages": attr_messages(state["prompt"], q, state["items"][i][1]),
@@ -114,10 +114,17 @@ def request_line(state: dict, i: int) -> str:
             "json_schema": {"name": "out", "schema": attr_schema(q["attributes"]), "strict": True},
         },
     }
+
+
+def request_line(state: dict, i: int) -> str:
+    body = request_body(state, i)
     return json.dumps({"custom_id": str(i), "method": "POST", "url": "/v1/chat/completions", "body": body})
 
 
 class BatchRun:
+    usd_per_grid = USD_PER_GRID
+    usage_key = "batch"
+
     def __init__(self, client, state: dict, path: Path, ask, log=print, poll_s=60.0, chunk=300, auto_limit=300, limit=0, prepare=None):
         self.client, self.state, self.path, self.ask, self.log = client, state, path, ask, log
         self.poll_s, self.chunk, self.auto_limit, self.limit = poll_s, chunk, auto_limit, limit
@@ -180,15 +187,18 @@ class BatchRun:
 
     def read(self, r: dict) -> None:
         i, resp = r["custom_id"], r.get("response") or {}
-        body = resp.get("body") or {}
+        self.store(i, resp.get("body") or {}, r.get("error"))
+
+    def store(self, i: str, body: dict, error=None) -> None:
+        """답 하나를 상태에 넣는다. 파일에 저장하지는 않는다."""
         u = body.get("usage") or {}
         for k in ("prompt_tokens", "completion_tokens"):
-            self.state["usage"]["batch"][k] += u.get(k, 0)
+            self.state["usage"][self.usage_key][k] += u.get(k) or 0
         try:
             a = json.loads(body["choices"][0]["message"]["content"])
             self.state["answers"][i] = {**a, "p": attr_score(a)}
         except (KeyError, IndexError, TypeError, ValueError):
-            self.state["answers"][i] = {"error": str(r.get("error") or body.get("error") or "답을 읽지 못함")[:300]}
+            self.state["answers"][i] = {"error": str(error or body.get("error") or "답을 읽지 못함")[:300]}
 
     def matches(self) -> list[int]:
         """기준값 이상이고 사람이 아직 "없다"고 하지 않은 번호들."""
@@ -213,14 +223,14 @@ class BatchRun:
                 bad = self.failed(c)
                 c["handled"] = True
                 self.save()
-                if self.ask(f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요? (약 {len(bad) * USD_PER_GRID:.2f}달러)",
+                if self.ask(f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요? (약 {len(bad) * self.usd_per_grid:.2f}달러)",
                             ["다시 보내기", "건너뛰기"])[0] == 0:
                     self.submit(bad, resend=True)
                     continue
             idx = next_chunk(st, self.chunk, self.limit)
             judged = sum(len(x["idx"]) for x in st["chunks"] if not x.get("resend"))
             rest = len(st["items"]) - judged
-            after = f"다음 묶음 {len(idx)}장, 약 {len(idx) * USD_PER_GRID:.2f}달러. 남은 후보 {rest}장"
+            after = f"다음 묶음 {len(idx)}장, 약 {len(idx) * self.usd_per_grid:.2f}달러. 남은 후보 {rest}장"
             shift = zone_shift(st, idx)
             if shift:
                 after += f". 여기부터는 {shift}입니다"
@@ -268,7 +278,7 @@ def to_result(state: dict, tracks: list[Track]) -> dict:
     rs = sorted(best.values(), key=lambda r: (r["p_match"] is None, -(r["p_match"] or 0.0)))
     return {
         **{k: state[k] for k in ("prompt", "query", "model", "threshold", "zones_chosen", "kinds", "status", "usage")},
-        "judge_mode": "batch", "candidates": len({x[0] for x in state["items"]}),
+        "judge_mode": state.get("judge", "batch"), "candidates": len({x[0] for x in state["items"]}),
         "judged_grids": len(state["answers"]), "results": rs,
     }
 

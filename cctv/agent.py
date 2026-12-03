@@ -3,7 +3,8 @@
 LangGraph로 단계를 잇는다: think(모델) → 툴 하나씩 → judge면 prepare → send → wait → review.
 사람에게 묻는 것은 모두 human 단계에서 한다. 이어 할 때 그 단계가 처음부터 다시 돌기 때문에,
 돈이 드는 일(모델 호출, 사진 보내기)과 같은 단계에 두지 않는다.
-대화와 진행은 <검색>.sqlite에, 보낸 사진과 답은 예전과 같은 .batch.json에 남는다.
+대화와 진행은 <검색>.sqlite에, 보낸 사진과 답은 .state.json(예전 Batch 검색은 .batch.json)에 남는다.
+사진은 일반 API로 30장씩 판단한다(live.py). 예전 Batch 상태는 Batch로 이어 간다.
 
 코드가 지키는 것: 구역이 헷갈리면 사람에게 묻기, 누적 auto_limit장을 넘기 전에 묻기,
 "찾았다"는 사람만 고르기, 같은 사진을 두 번 보내지 않기, 한 번 고를 때 모델 호출 MAX_THINK번까지.
@@ -26,7 +27,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from langsmith.run_helpers import tracing_context
 
-from cctv.batch import USD_PER_GRID, BatchRun
+from cctv.batch import BatchRun
 from cctv.tools import TOOLS, Finder
 from cctv.zones import choose_zones, zone_question, zones_by_human
 
@@ -56,7 +57,7 @@ class State(TypedDict, total=False):
     part: int  # 이 judge에서 몇 번째 묶음
     sent: int  # 이 judge에서 보낸 장수
     denied: int
-    asked_budget: bool
+    budget_until: int  # 사람이 허락한 누적 장수. 이 안에서는 다시 묻지 않는다
     question: dict | None
     status: str
 
@@ -151,16 +152,17 @@ class AgentSearch:
             q = {"targets": [], "question": s["prompt"], "subject": str(a["subject"]).strip()}
             self.st["query"] = {**q, "attributes": list(dict.fromkeys(attrs))}
             self.run.save()
-        return {"queue": queue, "part": 0, "sent": 0, "denied": 0, "asked_budget": False}
+        return {"queue": queue, "part": 0, "sent": 0, "denied": 0}
 
     def gate(self, s: State) -> dict:
-        """다음 묶음을 보내기 전에: 장수 한도, 누적 auto_limit 확인."""
+        """다음 묶음을 보내기 전에: 장수 한도, 누적 auto_limit 확인. 한 번 허락하면 auto_limit장만큼 더 보낸다."""
         n, total = len(self._next(s)), len(self._sent())
         if not n:
             return {"status": "limit"}
-        if total + n > self.run.auto_limit and not s["asked_budget"]:
+        if total + n > max(self.run.auto_limit, s.get("budget_until", 0)):
+            n = self._budget(s)
             why = s["call"]["args"].get("reason", "")
-            text = f"지금까지 {total}장을 봤습니다. {n}장을 더 보낼까요? (약 {n * USD_PER_GRID:.2f}달러) {why}".strip()
+            text = f"지금까지 {total}장을 봤습니다. {n}장을 더 보낼까요? (약 {n * self.run.usd_per_grid:.2f}달러) {why}".strip()
             return self._ask("budget", text, ["보내기", "이 후보는 보내지 않기", "그만"])
         return {}
 
@@ -177,7 +179,7 @@ class AgentSearch:
         elif chunk["status"] == "submitting":
             self.run.recover(chunk)
         n = len(chunk["idx"])
-        return {"queue": s["queue"][n:], "sent": s["sent"] + n, "part": s["part"] + 1, "asked_budget": False}
+        return {"queue": s["queue"][n:], "sent": s["sent"] + n, "part": s["part"] + 1}
 
     def wait(self, s: State) -> dict:
         c = self.st["chunks"][-1]
@@ -187,7 +189,7 @@ class AgentSearch:
             self.run.wait(c)
         bad = self.run.failed(c)
         if bad and not c.get("handled"):
-            cost = f"약 {len(bad) * USD_PER_GRID:.2f}달러"
+            cost = f"약 {len(bad) * self.run.usd_per_grid:.2f}달러"
             return self._ask("failed", f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요? ({cost})", ["다시 보내기", "건너뛰기"])
         return {}
 
@@ -243,7 +245,7 @@ class AgentSearch:
             if first == 2:
                 return stop
             if first == 0:
-                return {**out, "asked_budget": True}
+                return {**out, "budget_until": len(self._sent()) + self._budget(s)}
             if s["sent"]:
                 return {**out, "queue": []}
             return {**out, **self._reply(s, s["call"]["id"], {"error": "사용자가 이 후보는 보내지 말라고 했다"})}
@@ -286,6 +288,11 @@ class AgentSearch:
 
     def _left(self) -> dict:
         return {"not_yet_judged": len(self.finder.photos) - len(self._sent())}
+
+    def _budget(self, s: State) -> int:
+        """한 번 물을 때 허락받는 장수."""
+        n = max(len(self._next(s)), min(len(s["queue"]), self.run.auto_limit))
+        return min(n, self.run.limit - len(self._sent())) if self.run.limit else n
 
     def _next(self, s: State) -> list[list]:
         room = self.run.chunk
@@ -393,13 +400,13 @@ def make_chat(model: str):
 
 
 def new_state(prompt: str, model: str, threshold: float) -> dict:
-    """사진 판단 상태. 예전 .batch.json과 같은 형식에 agent 표시를 더한다."""
+    """사진 판단 상태. 예전 .batch.json과 같은 형식에 agent와 judge(판단 방식) 표시를 더한다."""
     zero = {"prompt_tokens": 0, "completion_tokens": 0}
     return {
-        "agent": True, "prompt": prompt, "model": model, "threshold": threshold,
+        "agent": True, "judge": "live", "prompt": prompt, "model": model, "threshold": threshold,
         "query": {"targets": [], "question": prompt, "subject": "", "attributes": []},
         "zones_chosen": {}, "kinds": {}, "items": [], "chunks": [], "answers": {}, "denied": [],
-        "status": "running", "usage": {"plan": {"calls": 0, **zero}, "batch": dict(zero)},
+        "status": "running", "usage": {"plan": {"calls": 0, **zero}, "live": dict(zero)},
     }
 
 
@@ -415,7 +422,7 @@ def run_agent(search: AgentSearch, db: Path, ask) -> dict:
                 first = {
                     "prompt": prompt, "messages": [first_message(prompt, [], {})], "history": [], "defs": {},
                     "zones_raw": {}, "zones": {}, "thinks": 0, "call": None, "queue": [], "part": 0, "sent": 0,
-                    "denied": 0, "asked_budget": False, "question": None, "status": "",
+                    "denied": 0, "budget_until": 0, "question": None, "status": "",
                 }
                 app.invoke(first, CONFIG)
             elif snap.next and not snap.interrupts:

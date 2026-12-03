@@ -77,6 +77,8 @@ class Env:
         self.answers, self.asked = list(answers), []
         self.st_path = tmp / "s.batch.json"
         self.state = new_state("사람 찾기", "m", 0.5)
+        del self.state["judge"]  # 예전 Batch 상태. 일반 API는 test_live.py
+        self.state["usage"]["batch"] = self.state["usage"].pop("live")
 
     def build(self):
         run = BatchRun(self.api, self.state, self.st_path, None, log=lambda *a: None, poll_s=0, **self.kw)
