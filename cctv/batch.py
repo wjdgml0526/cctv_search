@@ -9,6 +9,7 @@
 
 import io
 import json
+import os
 import time
 from pathlib import Path
 
@@ -124,6 +125,7 @@ def request_line(state: dict, i: int) -> str:
 class BatchRun:
     usd_per_grid = USD_PER_GRID
     usage_key = "batch"
+    dense = False  # 애매한 장면을 촘촘히 다시 보는지. Batch는 너무 오래 걸려 하지 않는다
 
     def __init__(self, client, state: dict, path: Path, ask, log=print, poll_s=60.0, chunk=300, auto_limit=300, limit=0, prepare=None):
         self.client, self.state, self.path, self.ask, self.log = client, state, path, ask, log
@@ -200,11 +202,12 @@ class BatchRun:
         except (KeyError, IndexError, TypeError, ValueError):
             self.state["answers"][i] = {"error": str(error or body.get("error") or "답을 읽지 못함")[:300]}
 
-    def matches(self) -> list[int]:
-        """기준값 이상이고 사람이 아직 "없다"고 하지 않은 번호들."""
+    def matches(self, low: float | None = None) -> list[int]:
+        """기준값(low를 주면 low) 이상이고 사람이 아직 "없다"고 하지 않은 번호들."""
+        low = self.state["threshold"] if low is None else low
         return [
             int(i) for i, a in self.state["answers"].items()
-            if a.get("p", 0) >= self.state["threshold"] and int(i) not in self.state["denied"]
+            if a.get("p", 0) >= low and int(i) not in self.state["denied"]
         ]
 
     def failed(self, c: dict) -> list[int]:
@@ -281,6 +284,28 @@ def to_result(state: dict, tracks: list[Track]) -> dict:
         "judge_mode": state.get("judge", "batch"), "candidates": len({x[0] for x in state["items"]}),
         "judged_grids": len(state["answers"]), "results": rs,
     }
+
+
+def scene_score(state: dict, scene: dict) -> tuple[float, int]:
+    """장면의 점수와 그 사진 번호. 다시 본 사진의 답이 있으면 그 최고점, 없으면 처음 사진의 최고점."""
+    ok = [i for i in scene["dense"] if "p" in state["answers"].get(str(i), {})]
+    return max((state["answers"][str(i)]["p"], i) for i in ok or scene["photos"])
+
+
+def save_scenes(state: dict, scenes: list[dict], path: Path) -> Path:
+    """애매한 장면들을 점수 내림차순으로 보여 주는 .md. 다시 본 사진과 처음 사진을 함께 넣는다."""
+    lines = [f"# {state['prompt']}: 애매한 장면 {len(scenes)}개", ""]
+    for n, sc in enumerate(sorted(scenes, key=lambda x: -scene_score(state, x)[0]), 1):
+        best = scene_score(state, sc)[1]
+        first = max(sc["photos"], key=lambda i: state["answers"][str(i)]["p"])
+        lines += [f"## {n}. `{state['items'][best][0]}`", ""]
+        shown = [("다시 본 사진", best)] if best != first else []
+        for name, i in [*shown, ("처음 사진", first)]:
+            a = state["answers"][str(i)]
+            lines += [f"{name} p={a['p']:.2f}", "", f"> {a.get('reason', '')}", "",
+                      f"![]({os.path.relpath(state['items'][i][1], path.parent)})", ""]
+    path.write_text("\n".join(lines))
+    return path
 
 
 def writer(tracks: list[Track], path: Path, top: int = 30):

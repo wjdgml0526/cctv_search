@@ -19,6 +19,7 @@ class LiveRun(BatchRun):
     # 2026-12-02 실측(판단 150회, 입력 $1·출력 $5 / 100만 토큰). 물을 때 보여 주는 어림값
     usd_per_grid = 0.0018
     usage_key = "live"
+    dense = True
 
     def __init__(self, client, state, path, ask, chunk=30, workers=8, **kw):
         super().__init__(client, state, path, ask, chunk=chunk, **kw)

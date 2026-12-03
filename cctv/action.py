@@ -92,6 +92,20 @@ class ActionGrids:
             self.by_track[t.id] = list(plan)
             self.by_path |= {p: (t, idx) for p, idx in plan.items()}
 
+    @classmethod
+    def for_spans(cls, spans: list[tuple[Track, float, float]], sp: Spacing) -> ActionGrids:
+        """트랙의 정해진 시간(ms)만 간격 sp로 나눈 격자. 멈춘 물체도 장수를 줄이지 않는다."""
+        out = cls([], sp)
+        for t, s, e in spans:
+            times = [b[0] for b in t.boxes]
+            for a, b in windows(s, e, sp.span_s * 1000, sp.step_s * 1000):
+                idx = _cells(times, a, b, sp.gap_s * 1000)
+                if len(idx) > 1:
+                    p = str(OUT_DIR / t.id.rsplit("-", 2)[0] / f"{t.id}-{sp.tag}-{round(a)}-{round(b)}.jpg")
+                    out.by_path[p] = (t, idx)
+                    out.by_track.setdefault(t.id, []).append(p)
+        return out
+
     def paths(self, t: Track) -> list[str]:
         return self.by_track.get(t.id, [])
 

@@ -1,6 +1,6 @@
 """에이전트 검색: terra가 프롬프트를 보고 필요한 툴만 불러 후보를 고르고, 고른 것만 판단한다.
 
-LangGraph로 단계를 잇는다: think(모델) → 툴 하나씩 → judge면 prepare → send → wait → review.
+LangGraph로 단계를 잇는다: think(모델) → 툴 하나씩 → judge면 prepare → send → wait → review → maybe → (wait) → show.
 사람에게 묻는 것은 모두 human 단계에서 한다. 이어 할 때 그 단계가 처음부터 다시 돌기 때문에,
 돈이 드는 일(모델 호출, 사진 보내기)과 같은 단계에 두지 않는다.
 대화와 진행은 <검색>.sqlite에, 보낸 사진과 답은 .state.json(예전 Batch 검색은 .batch.json)에 남는다.
@@ -27,11 +27,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from langsmith.run_helpers import tracing_context
 
-from cctv.batch import BatchRun
+from cctv.action import ActionGrids, Spacing
+from cctv.batch import BatchRun, save_scenes
+from cctv.search import grids_of, video_of
 from cctv.tools import TOOLS, Finder
 from cctv.zones import choose_zones, zone_question, zones_by_human
 
 MAX_THINK = 6
+MAYBE = 0.4  # 기준값 아래라도 이 점수 이상이면, 고른 후보를 다 본 뒤 촘촘히 다시 보고 사람에게 보여 준다
+DENSE = Spacing(0.2)
 CONFIG = {"configurable": {"thread_id": "search"}, "recursion_limit": 10_000}
 SYSTEM = (
     "You search fixed CCTV footage for what the user's request describes. Use only the tools you need. "
@@ -158,7 +162,7 @@ class AgentSearch:
         """다음 묶음을 보내기 전에: 장수 한도, 누적 auto_limit 확인. 한 번 허락하면 auto_limit장만큼 더 보낸다."""
         n, total = len(self._next(s)), len(self._sent())
         if not n:
-            return {"status": "limit"}
+            return {}  # 장수 한도. maybe로 간다
         if total + n > max(self.run.auto_limit, s.get("budget_until", 0)):
             n = self._budget(s)
             why = s["call"]["args"].get("reason", "")
@@ -198,7 +202,7 @@ class AgentSearch:
         if not c.get("handled"):
             bad = self.run.failed(c)
             c["handled"] = True  # submit이 함께 저장하므로 꺼져도 두 번 보내지 않는다
-            self.run.submit(bad, resend=True)
+            self.run.submit(bad, resend=True, key=c["key"] if self._is_dense(c) else None)
         return {}
 
     def review(self, s: State) -> dict:
@@ -209,13 +213,50 @@ class AgentSearch:
             return self._ask("hits", text, ["찾았다", "없다(다음으로)"])
         return {}
 
+    def maybe(self, s: State) -> dict:
+        """고른 후보를 다 봤거나 장수 한도에 걸렸을 때: 아직 묻지 않은 애매한 장면을 모아 촘촘한 사진을 만든다."""
+        idx = self.run.matches(MAYBE)
+        if not idx:
+            return {"status": "limit"} if s["queue"] else {}
+        if self._scenes(s):
+            return {}  # 만든 뒤 꺼졌다 이어 하는 경우
+        key = f"{s['call']['id']}:dense"
+        scenes = self._find_scenes(idx, key)
+        spans = [(self.finder.tracks[sc["track"]], a, b) for sc in scenes for a, b in sc["todo"]]
+        grids = ActionGrids.for_spans(spans if self.run.dense else [], DENSE)
+        made = self._make(grids)
+        new = []
+        for sc in scenes:
+            t = self.finder.tracks[sc["track"]]
+            for a, b in sc.pop("todo"):
+                for p in ActionGrids.for_spans([(t, a, b)], DENSE).by_path:
+                    if p in made:
+                        sc["dense"].append(len(self.st["items"]))
+                        new.append(len(self.st["items"]))
+                        self.st["items"].append([t.id, p, 0])
+        self.st.setdefault("scenes", []).extend(scenes)
+        if new:
+            self.run.log(f"애매한 사진 {len(idx)}장을 0.2초 간격 {len(new)}장으로 다시 본다")
+            self.run.submit(new, key=key)
+        else:
+            self.run.save()
+        return {}
+
+    def show(self, s: State) -> dict:
+        scenes = self._scenes(s)
+        md = self.write(self.st)
+        md = save_scenes(self.st, scenes, md.with_name(md.stem + ".maybe.md"))
+        text = f"아직 못 찾았습니다. {MAYBE}점 이상이던 장면이 {len(scenes)}개 있습니다. 보고 골라 주세요: {md}"
+        return self._ask("maybe", text, ["이 중에 있다", "없다(다음으로)", "그만"])
+
     def report(self, s: State) -> dict:
         """판단 결과를 글로 줄여 새 대화를 시작한다(오래 기다린 뒤에도 이어지게)."""
         if not self._left()["not_yet_judged"]:
             return {"status": "not_found"}
         a = s["call"]["args"]
         used = {c: s["defs"][c] for c in a["candidates"]}
-        judged = [(self.st["answers"].get(str(i)) or {}, it) for i, it in enumerate(self.st["items"])][-max(1, s["sent"]):]
+        dense = self._dense_ids()
+        judged = [(self.st["answers"].get(str(i)) or {}, it) for i, it in enumerate(self.st["items"]) if i not in dense][-max(1, s["sent"]):]
         top = sorted((x for x, _ in judged if "p" in x), key=lambda x: -x["p"])[:5]
         line = (
             f"judge {json.dumps(used, ensure_ascii=False)}: {s['sent']} photos sent, not found. "
@@ -255,6 +296,12 @@ class AgentSearch:
             if first == 0:
                 return {**out, "status": "found"}
             return {**out, "denied": s["denied"] + self._deny()}
+        if kind == "maybe":
+            if first == 0:
+                return {**out, "status": "found"}
+            if first == 2:
+                return stop
+            return {**out, "denied": s["denied"] + self._deny_scenes(s)}
         raise ValueError(kind)
 
     def after_human(self, s: State) -> str:
@@ -267,7 +314,7 @@ class AgentSearch:
             if c.get("skip"):
                 return "skip_failed"
             if not s.get("queue") and s.get("sent"):
-                return "report"
+                return "maybe"
             return "gate" if s.get("queue") else "pick"
         return "zone" if c.get("name") == "find_in_zone" else "pick"  # pick은 남은 툴이 없으면 think로 간다
 
@@ -284,7 +331,9 @@ class AgentSearch:
         return {"history": history, "messages": [first_message(s["prompt"], history, s["defs"])], "thinks": 0, "call": None}
 
     def _sent(self) -> set[str]:
-        return {it[1] for it in self.st["items"]}
+        """처음 보는 사진들. 촘촘히 다시 본 사진은 장수에 세지 않는다."""
+        dense = self._dense_ids()
+        return {it[1] for i, it in enumerate(self.st["items"]) if i not in dense}
 
     def _left(self) -> dict:
         return {"not_yet_judged": len(self.finder.photos) - len(self._sent())}
@@ -299,6 +348,64 @@ class AgentSearch:
         if self.run.limit:
             room = min(room, self.run.limit - len(self._sent()))
         return s["queue"][: max(0, room)]
+
+    def _scenes(self, s: State) -> list[dict]:
+        """이 judge에서 모은 애매한 장면들."""
+        key = f"{s['call']['id']}:dense"
+        return [sc for sc in self.st.get("scenes", []) if sc["key"] == key]
+
+    @staticmethod
+    def _is_dense(chunk: dict) -> bool:
+        return str(chunk.get("key", "")).endswith(":dense")
+
+    def _window(self, i: int) -> tuple[float, float] | None:
+        tid, grid, _ = self.st["items"][i]
+        t = self.finder.tracks[tid]
+        k = grids_of(t).index(grid)
+        return tuple(t.windows[k]) if k < len(t.windows) else None
+
+    def _find_scenes(self, idx: list[int], key: str) -> list[dict]:
+        """트랙마다 겹치는 시간을 합친 장면들. todo: 아직 다시 보지 않았고 사람이 "없다"고도 하지 않은 시간."""
+        dense = self._dense_ids()
+        seen: dict[str, list] = {}
+        for sc in self.st.get("scenes", []):
+            if sc["span"]:
+                seen.setdefault(sc["track"], []).append(sc["span"])
+        for i in self.st["denied"]:
+            if i not in dense and (w := self._window(i)):
+                seen.setdefault(self.st["items"][i][0], []).append(w)
+        out: list[dict] = []
+        for tid, w, i in sorted((self.st["items"][i][0], self._window(i) or (), i) for i in idx if i not in dense):
+            last = out[-1] if out else None
+            if w and last and last["track"] == tid and last["span"] and w[0] <= last["span"][1]:
+                last["span"][1] = max(last["span"][1], w[1])
+                last["photos"].append(i)
+            else:
+                out.append({"key": key, "track": tid, "span": list(w), "photos": [i], "dense": []})
+        for sc in out:
+            sc["todo"] = _minus(sc["span"], seen.get(sc["track"], [])) if sc["span"] else []
+        return out
+
+    def _make(self, grids: ActionGrids) -> set[str]:
+        """영상마다 만들고, 만들지 못한 사진은 뺀다(그 장면은 처음 사진으로 보여 준다)."""
+        by: dict[str, list[str]] = {}
+        for p, (t, _) in grids.by_path.items():
+            by.setdefault(video_of(t.id), []).append(p)
+        for video, ps in by.items():
+            try:
+                grids.prepare(ps)
+            except (OSError, KeyError, ValueError, RuntimeError) as e:
+                self.run.log(f"촘촘한 사진을 만들지 못했다: {video} ({type(e).__name__}: {e})")
+        return {p for p in grids.by_path if Path(p).exists()}
+
+    def _dense_ids(self) -> set[int]:
+        return {i for sc in self.st.get("scenes", []) for i in sc["dense"]}
+
+    def _deny_scenes(self, s: State) -> int:
+        scenes = self._scenes(s)
+        self.st["denied"] += [i for sc in scenes for i in [*sc["photos"], *sc["dense"]] if i not in self.st["denied"]]
+        self.run.save()
+        return len(scenes)
 
     def _deny(self) -> int:
         hits = self.run.matches()
@@ -347,10 +454,18 @@ class AgentSearch:
             return "pick" if left else "think"
         return {"judge": "prepare", "ask_user": "user", "find_in_zone": "zone"}.get(c["name"], "tool")
 
+    def _after_wait(self, s: State) -> str:
+        return "show" if self._is_dense(self.st["chunks"][-1]) else "review"
+
+    def _after_maybe(self, s: State) -> str:
+        if not self.run.matches(MAYBE):
+            return "report"
+        return "wait" if any(sc["dense"] for sc in self._scenes(s)) else "show"
+
     def build(self, checkpointer):
         g = StateGraph(State)
         for n in ("think", "pick", "tool", "zone_choose", "user", "prepare", "gate", "send", "wait", "resend",
-                  "review", "report", "human", "finish"):
+                  "review", "maybe", "show", "report", "human", "finish"):
             g.add_node(n, getattr(self, n))
         g.add_node("zone", lambda s: {})
         g.add_node("resend_mark", lambda s: {"call": {k: v for k, v in s["call"].items() if k != "resend"}})
@@ -363,13 +478,15 @@ class AgentSearch:
         g.add_conditional_edges("zone_choose", self._ask_or("zone"))
         g.add_conditional_edges("user", self._ask_or("pick"))
         g.add_conditional_edges("prepare", lambda s: "gate" if s.get("call") else "pick")
-        g.add_conditional_edges("gate", self._ask_or("send"))
+        g.add_conditional_edges("gate", self._ask_or(lambda s: "send" if self._next(s) else "maybe"))
         g.add_edge("send", "wait")
-        g.add_conditional_edges("wait", self._ask_or("review"))
+        g.add_conditional_edges("wait", self._ask_or(self._after_wait))
         g.add_edge("resend_mark", "resend")
         g.add_edge("resend", "wait")
-        g.add_edge("skip_failed", "review")
-        g.add_conditional_edges("review", self._ask_or(lambda s: "gate" if s["queue"] else "report"))
+        g.add_conditional_edges("skip_failed", self._after_wait)
+        g.add_conditional_edges("review", self._ask_or(lambda s: "gate" if s["queue"] else "maybe"))
+        g.add_conditional_edges("maybe", self._ask_or(self._after_maybe))
+        g.add_edge("show", "human")
         g.add_conditional_edges("report", self._ask_or("think"))
         g.add_conditional_edges("human", self.after_human)
         g.add_edge("finish", END)
@@ -379,6 +496,14 @@ class AgentSearch:
         self.st["chunks"][-1]["handled"] = True
         self.run.save()
         return {"call": {k: v for k, v in s["call"].items() if k != "skip"}}
+
+
+def _minus(span: list[float], seen: list) -> list[tuple[float, float]]:
+    """span에서 seen과 겹치는 시간을 뺀 나머지."""
+    out = [tuple(span)]
+    for a, b in seen:
+        out = [x for s, e in out for x in ((s, min(e, a)), (max(s, b), e)) if x[1] > x[0]]
+    return out
 
 
 def first_message(prompt: str, history: list[str], defs: dict) -> HumanMessage:
