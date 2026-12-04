@@ -4,7 +4,8 @@ LangGraph로 단계를 잇는다: think(모델) → 툴 하나씩 → judge면 p
 사람에게 묻는 것은 모두 human 단계에서 한다. 이어 할 때 그 단계가 처음부터 다시 돌기 때문에,
 돈이 드는 일(모델 호출, 사진 보내기)과 같은 단계에 두지 않는다.
 대화와 진행은 <검색>.sqlite에, 보낸 사진과 답은 .state.json(예전 Batch 검색은 .batch.json)에 남는다.
-사진은 일반 API로 30장씩 판단한다(live.py). 예전 Batch 상태는 Batch로 이어 간다.
+사진은 일반 API로 30장씩 판단한다(live.py). 새 검색은 원본 크기 사진(sheet.py)을 보내기 직전에 만들고,
+예전 검색은 미리 만든 격자로, 예전 Batch 상태는 Batch로 이어 간다.
 
 코드가 지키는 것: 구역이 헷갈리면 사람에게 묻기, 누적 auto_limit장을 넘기 전에 묻기,
 "찾았다"는 사람만 고르기, 같은 사진을 두 번 보내지 않기, 한 번 고를 때 모델 호출 MAX_THINK번까지.
@@ -27,15 +28,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from langsmith.run_helpers import tracing_context
 
-from cctv.action import ActionGrids, Spacing
 from cctv.batch import BatchRun, save_scenes
-from cctv.search import grids_of, video_of
 from cctv.tools import TOOLS, Finder
 from cctv.zones import choose_zones, zone_question, zones_by_human
 
 MAX_THINK = 6
 MAYBE = 0.4  # 기준값 아래라도 이 점수 이상이면, 고른 후보를 다 본 뒤 촘촘히 다시 보고 사람에게 보여 준다
-DENSE = Spacing(0.2)
 CONFIG = {"configurable": {"thread_id": "search"}, "recursion_limit": 10_000}
 SYSTEM = (
     "You search fixed CCTV footage for what the user's request describes. Use only the tools you need. "
@@ -222,18 +220,18 @@ class AgentSearch:
             return {}  # 만든 뒤 꺼졌다 이어 하는 경우
         key = f"{s['call']['id']}:dense"
         scenes = self._find_scenes(idx, key)
-        spans = [(self.finder.tracks[sc["track"]], a, b) for sc in scenes for a, b in sc["todo"]]
-        grids = ActionGrids.for_spans(spans if self.run.dense else [], DENSE)
-        made = self._make(grids)
+        plans = {}
+        if self.run.dense:
+            plans = {(sc["track"], a, b): self.finder.dense(sc["track"], a, b) for sc in scenes for a, b in sc["todo"]}
+        made = self._make([p for ps in plans.values() for p in ps])
         new = []
         for sc in scenes:
-            t = self.finder.tracks[sc["track"]]
             for a, b in sc.pop("todo"):
-                for p in ActionGrids.for_spans([(t, a, b)], DENSE).by_path:
+                for p in plans.get((sc["track"], a, b), []):
                     if p in made:
                         sc["dense"].append(len(self.st["items"]))
                         new.append(len(self.st["items"]))
-                        self.st["items"].append([t.id, p, 0])
+                        self.st["items"].append([sc["track"], p, 0])
         self.st.setdefault("scenes", []).extend(scenes)
         if new:
             self.run.log(f"애매한 사진 {len(idx)}장을 0.2초 간격 {len(new)}장으로 다시 본다")
@@ -360,9 +358,7 @@ class AgentSearch:
 
     def _window(self, i: int) -> tuple[float, float] | None:
         tid, grid, _ = self.st["items"][i]
-        t = self.finder.tracks[tid]
-        k = grids_of(t).index(grid)
-        return tuple(t.windows[k]) if k < len(t.windows) else None
+        return self.finder.span_of(tid, grid)
 
     def _find_scenes(self, idx: list[int], key: str) -> list[dict]:
         """트랙마다 겹치는 시간을 합친 장면들. todo: 아직 다시 보지 않았고 사람이 "없다"고도 하지 않은 시간."""
@@ -386,17 +382,13 @@ class AgentSearch:
             sc["todo"] = _minus(sc["span"], seen.get(sc["track"], [])) if sc["span"] else []
         return out
 
-    def _make(self, grids: ActionGrids) -> set[str]:
+    def _make(self, paths: list[str]) -> set[str]:
         """영상마다 만들고, 만들지 못한 사진은 뺀다(그 장면은 처음 사진으로 보여 준다)."""
-        by: dict[str, list[str]] = {}
-        for p, (t, _) in grids.by_path.items():
-            by.setdefault(video_of(t.id), []).append(p)
-        for video, ps in by.items():
-            try:
-                grids.prepare(ps)
-            except (OSError, KeyError, ValueError, RuntimeError) as e:
-                self.run.log(f"촘촘한 사진을 만들지 못했다: {video} ({type(e).__name__}: {e})")
-        return {p for p in grids.by_path if Path(p).exists()}
+        def failed(video, e):
+            self.run.log(f"촘촘한 사진을 만들지 못했다: {video} ({type(e).__name__}: {e})")
+
+        self.finder.prepare(paths, on_error=failed)
+        return {p for p in paths if Path(p).exists()}
 
     def _dense_ids(self) -> set[int]:
         return {i for sc in self.st.get("scenes", []) for i in sc["dense"]}
@@ -525,10 +517,11 @@ def make_chat(model: str):
 
 
 def new_state(prompt: str, model: str, threshold: float) -> dict:
-    """사진 판단 상태. 예전 .batch.json과 같은 형식에 agent와 judge(판단 방식) 표시를 더한다."""
+    """사진 판단 상태. 예전 .batch.json과 같은 형식에 agent, judge(판단 방식), photos(사진 방식) 표시를 더한다.
+    photos가 없는 예전 상태는 미리 만든 격자로 이어 간다."""
     zero = {"prompt_tokens": 0, "completion_tokens": 0}
     return {
-        "agent": True, "judge": "live", "prompt": prompt, "model": model, "threshold": threshold,
+        "agent": True, "judge": "live", "photos": "sheet", "prompt": prompt, "model": model, "threshold": threshold,
         "query": {"targets": [], "question": prompt, "subject": "", "attributes": []},
         "zones_chosen": {}, "kinds": {}, "items": [], "chunks": [], "answers": {}, "denied": [],
         "status": "running", "usage": {"plan": {"calls": 0, **zero}, "live": dict(zero)},

@@ -1,6 +1,7 @@
 """에이전트가 부르는, 후보를 찾는 툴. 이미 만든 캐시만 조회해서 돈이 들지 않는다.
 
-후보 하나는 사진 한 장(트랙 id, 그 트랙의 몇 번째 격자)이다. 툴은 장수와 번호만 돌려주고,
+후보 하나는 사진 한 장(트랙 id, 그 트랙의 몇 번째 사진)이다. sheets=True면 원본 크기로 채운 사진(sheet.py),
+아니면 미리 만든 격자(예전 검색을 이어 할 때)다. 툴은 장수와 번호만 돌려주고,
 번호가 가리키는 후보는 부른 툴과 인자(defs)로 다시 구할 수 있어 중간에 꺼져도 이어진다.
 """
 
@@ -8,6 +9,8 @@ from bisect import bisect_left
 from collections import Counter
 from pathlib import Path
 
+from cctv import sheet
+from cctv.action import ActionGrids, Spacing
 from cctv.search import COCO_CLASSES, grids_of, order_candidates, video_of
 from cctv.sweep import load_sweep
 from cctv.track import Track
@@ -15,6 +18,7 @@ from cctv.zones import zone_tier
 
 NEAR_EXPAND = 1.2  # 박스를 이만큼 넓혀 겹치면 "옆"
 NEAR_MS = 600.0  # 훑기(0.5초 간격)에서 시각이 이보다 먼 검출은 보지 않는다
+DENSE = Spacing(0.2)  # 예전 격자 검색에서 애매한 장면을 다시 볼 간격
 Photo = tuple[str, int]
 
 
@@ -68,18 +72,65 @@ TOOLS = [
 class Finder:
     """defs: 후보 번호 → {"tool", "args"}. zones: 카메라 → 정해진 구역(choose_zones·confirm_zones 결과)."""
 
-    def __init__(self, tracks: list[Track], zone_files=None, camera_of=None, sweep_dir=Path("cache/sweep")):
+    def __init__(self, tracks: list[Track], zone_files=None, camera_of=None, sweep_dir=Path("cache/sweep"), sheets=False):
+        """sheets: 원본 크기 사진을 쓴다. 후보는 예전처럼 격자가 있는 트랙이다."""
         self.tracks = {t.id: t for t in tracks if grids_of(t)}
-        self.photos: set[Photo] = {(t.id, i) for t in self.tracks.values() for i in range(len(grids_of(t)))}
+        self.sheets = sheets
+        self._new: dict[str, sheet.Sheet] = {}  # 경로 → 원본 크기 사진(처음 볼 것과 다시 볼 것)
+        self._old = ActionGrids([], DENSE)  # 예전 방식의 다시 볼 격자
+        self._paths: dict[str, list[tuple[str, tuple[float, float] | None]]] = {}  # 트랙 → [(경로, 시간)]
+        for t in self.tracks.values():
+            if sheets:
+                ss = sheet.plan_track(t)
+                self._new |= {s.path: s for s in ss}
+                self._paths[t.id] = [(s.path, s.span) for s in ss]
+            else:
+                gs = grids_of(t)
+                self._paths[t.id] = [(g, tuple(t.windows[k]) if k < len(t.windows) else None) for k, g in enumerate(gs)]
+        self.photos: set[Photo] = {(tid, i) for tid, ps in self._paths.items() for i in range(len(ps))}
         self.zone_files, self.camera_of, self.sweep_dir = zone_files or {}, camera_of or {}, sweep_dir
         self._sweep: dict[str, tuple[list[float], list]] = {}
 
     def grid(self, p: Photo) -> str:
-        return grids_of(self.tracks[p[0]])[p[1]]
+        return self._paths[p[0]][p[1]][0]
+
+    def span(self, p: Photo) -> tuple[float, float] | None:
+        """사진이 담는 시간(ms). 예전 직렬 캐시의 격자는 None."""
+        return self._paths[p[0]][p[1]][1]
+
+    def span_of(self, tid: str, path: str) -> tuple[float, float] | None:
+        return next((w for g, w in self._paths.get(tid, []) if g == path), None)
+
+    def dense(self, tid: str, a: float, b: float) -> list[str]:
+        """시간 [a, b]를 0.2초 간격으로 다시 볼 사진 경로들. 아직 만들지는 않는다."""
+        t = self.tracks[tid]
+        if self.sheets:
+            ss = sheet.plan_span(t, a, b)
+            self._new |= {s.path: s for s in ss}
+            return [s.path for s in ss]
+        ag = ActionGrids.for_spans([(t, a, b)], DENSE)
+        self._old.by_path |= ag.by_path
+        return list(ag.by_path)
+
+    def prepare(self, paths: list[str], on_error=None) -> None:
+        """보낼 사진 중 없는 것을 영상마다 만든다. on_error(영상, 오류)를 주면 그 영상만 건너뛴다."""
+        by: dict[str, list[str]] = {}
+        for p in paths:
+            if not Path(p).exists() and (p in self._new or p in self._old.by_path):
+                tid = self._new[p].track if p in self._new else self._old.by_path[p][0].id
+                by.setdefault(video_of(tid), []).append(p)
+        for video, ps in by.items():
+            try:
+                sheet.make(video, [self._new[p] for p in ps if p in self._new])
+                self._old.prepare([p for p in ps if p in self._old.by_path])
+            except (OSError, KeyError, ValueError, RuntimeError) as e:
+                if on_error is None:
+                    raise
+                on_error(video, e)
 
     def ordered(self, photos: set[Photo]) -> list[Photo]:
         by: dict[str, list[int]] = {}
-        for tid, i in photos:
+        for tid, i in sorted(photos):  # 집합 순서는 실행마다 달라서, 다른 기준이 같으면 트랙 id 순으로 둔다
             by.setdefault(tid, []).append(i)
         return [(t.id, i) for t in order_candidates([self.tracks[k] for k in by], []) for i in sorted(by[t.id])]
 
@@ -143,7 +194,7 @@ class Finder:
 
     def _near(self, p: Photo, classes: set[str]) -> bool:
         t = self.tracks[p[0]]
-        s, e = t.windows[p[1]] if p[1] < len(t.windows) else (t.start_ms, t.end_ms)
+        s, e = self.span(p) or (t.start_ms, t.end_ms)
         times, dets = self._samples(video_of(t.id))
         for ms, x1, y1, x2, y2 in t.boxes:
             if not s <= ms <= e:

@@ -250,6 +250,14 @@ def test_tools_find(tmp_path):
         f.find("find_in_zone", {"candidates": "c1", "part": "main"}, {}, {})
 
 
+def test_order_does_not_depend_on_set_order(tmp_path):
+    ts = [_t(tmp_path, n) for n in (3, 1, 2)]  # 정렬 기준이 모두 같은 후보들
+    f = Finder(ts, {}, {}, tmp_path)
+    want = [("v-000-1", 0), ("v-000-2", 0), ("v-000-3", 0)]
+    # 집합을 꺼내는 순서는 실행마다 다르므로, 그 순서를 직접 바꿔 넣어 본다
+    assert f.ordered(want[::-1]) == f.ordered([want[1], want[0], want[2]]) == want
+
+
 def test_nothing_is_stored_or_traced(monkeypatch):
     from langsmith.utils import tracing_is_enabled
 

@@ -81,6 +81,37 @@ def plan_grids(t: Track, sp: Spacing) -> dict[str, list[int]]:
     return out
 
 
+def source_of(video: str) -> Path:
+    """영상 이름(video_key) → 원본 영상 경로. 배경 차분 캐시에 적혀 있다."""
+    return Path(json.loads((MOTION_DIR / f"{video}.json").read_text())["source"])
+
+
+def read_crops(source: Path, wants: list[tuple[tuple, float]]) -> list:
+    """wants: ((ms, x1, y1, x2, y2), 넓힐 배수). 그 시각 이후 첫 프레임에서 잘라 wants 순서대로 돌려준다.
+    녹화기 영상은 시각으로 바로 건너뛰면 어긋날 수 있어 처음부터 읽는다."""
+    order = sorted(range(len(wants)), key=lambda i: wants[i][0][0])
+    out: list = [None] * len(wants)
+    cap = cv2.VideoCapture(str(source))
+    n = 0
+    try:
+        while n < len(order) and cap.grab():
+            ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+            if wants[order[n]][0][0] > ms + 1.0:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok:
+                continue
+            while n < len(order) and wants[order[n]][0][0] <= ms + 1.0:
+                box, scale = wants[order[n]]
+                out[order[n]] = crop(frame, box[1:], scale)
+                n += 1
+    finally:
+        cap.release()
+    if n < len(order):
+        raise RuntimeError(f"사진을 만들 프레임을 다 읽지 못했다: {source} ({n}/{len(order)})")
+    return out
+
+
 class ActionGrids:
     """트랙마다 새 격자 경로를 정하고(paths), 보낼 것만 만든다(prepare)."""
 
@@ -118,39 +149,16 @@ class ActionGrids:
             self._make(video, ps)
 
     def _make(self, key: str, paths: list[str]) -> None:
-        source = Path(json.loads((MOTION_DIR / f"{key}.json").read_text())["source"])
+        source = source_of(key)
         start = start_time(source)
         rp = RefineParams()
-        want = sorted(
-            (self.by_path[p][0].boxes[i], p, i, self.by_path[p][0].group == 3)
-            for p in paths
-            for i in self.by_path[p][1]
-        )
-        left = {p: len(self.by_path[p][1]) for p in paths}
+        want = [(p, self.by_path[p][0].boxes[i], self.by_path[p][0].group == 3) for p in paths for i in self.by_path[p][1]]
+        cut = read_crops(source, [(b, rp.motion_crop_scale if m else rp.crop_scale) for _, b, m in want])
         crops: dict[str, list[tuple[float, object]]] = {p: [] for p in paths}
-        # 녹화기 영상은 시각으로 바로 건너뛰면 어긋날 수 있어 처음부터 읽는다
-        cap = cv2.VideoCapture(str(source))
-        n = 0
-        try:
-            while n < len(want) and cap.grab():
-                ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-                if want[n][0][0] > ms + 1.0:
-                    continue
-                ok, frame = cap.retrieve()
-                if not ok:
-                    continue
-                while n < len(want) and want[n][0][0] <= ms + 1.0:
-                    box, p, _, motion = want[n]
-                    scale = rp.motion_crop_scale if motion else rp.crop_scale
-                    crops[p].append((box[0], crop(frame, box[1:], scale)))
-                    left[p] -= 1
-                    if not left[p]:
-                        self._save(p, crops.pop(p), start, rp)
-                    n += 1
-        finally:
-            cap.release()
-        if n < len(want):
-            raise RuntimeError(f"격자를 만들 프레임을 다 읽지 못했다: {source} ({n}/{len(want)})")
+        for (p, b, _), c in zip(want, cut):
+            crops[p].append((b[0], c))
+        for p in paths:
+            self._save(p, sorted(crops[p], key=lambda x: x[0]), start, rp)
 
     @staticmethod
     def _save(path: str, crops: list, start, rp: RefineParams) -> None:

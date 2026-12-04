@@ -73,7 +73,6 @@ def run_agent_search(state_path: Path, tracks, md_top: int) -> None:
     state = json.loads(state_path.read_text())
     base = str(state_path).removesuffix(".batch.json").removesuffix(".state.json")
     live = state.get("judge") == "live"  # 표시가 없으면 예전 Batch 검색이다
-    run = (LiveRun if live else BatchRun)(OpenAI(), state, state_path, ask, limit=state["limit"])
     out, zones_dir = Path(base + ".json"), Path(state["zones_dir"] or ".")
     zone_files, camera_of = {}, {}
     if state["zones_dir"]:
@@ -81,9 +80,11 @@ def run_agent_search(state_path: Path, tracks, md_top: int) -> None:
         from cctv.zones import load_zone_maps
 
         camera_of, zone_files = load_zone_maps(zones_dir, {video_of(t.id) for t in tracks})
+    # 표시가 없으면 예전 검색이라 미리 만든 격자로 이어 간다
+    finder = Finder(tracks, zone_files, camera_of, sheets=state.get("photos") == "sheet")
+    run = (LiveRun if live else BatchRun)(OpenAI(), state, state_path, ask, limit=state["limit"], prepare=finder.prepare)
     search_ = AgentSearch(
-        make_chat(state["model"]), LLM(OPENAI, state["model"]), Finder(tracks, zone_files, camera_of),
-        run, writer(tracks, out, md_top), zones_dir,
+        make_chat(state["model"]), LLM(OPENAI, state["model"]), finder, run, writer(tracks, out, md_top), zones_dir,
     )
     st = run_agent(search_, Path(base + ".sqlite"), ask)
     p, b = st["usage"]["plan"], st["usage"][run.usage_key]
