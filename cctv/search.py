@@ -186,6 +186,14 @@ ATTR_SYSTEM = _GRID_INTRO + (
     "(unclear when the image quality or the view does not let you tell). "
     "score: 0 to 100, how likely this object is what the request is looking for. "
     "Unclear conditions lower the score but do not make it 0. "
+    # 사진 칸 사이에 빠진 순간을 앞뒤 변화로 판단하게 한다. G506 출입구 정답이 0.1 → 0.9점,
+    # 2026-12-02 표본 80장은 AP가 거의 같고 0.5점 이상 오답은 조금 줄었다(2026-12-04)
+    "The crops are samples in time, so the exact moment of an action often falls between them. "
+    "Judge like a person reviewing the footage: if earlier and later crops show a change that this "
+    "object most likely caused (for example an item that was not there appears next to it, or an item "
+    "it was holding is gone), treat the action as having happened and answer yes, and name the crops "
+    "that show the change in the reason. Answer unclear only when the change is not visible or could "
+    "easily have another cause. "
     "reason: one sentence in Korean about what you see. "
     "Reply in JSON with keys subject, attributes (a list of name and answer), score, reason."
 )
