@@ -29,7 +29,7 @@ from langgraph.types import Command, interrupt
 from langsmith.run_helpers import tracing_context
 
 from cctv.batch import BatchRun, save_scenes
-from cctv.rank import plan_rank, scores, tiers
+from cctv.rank import plan_rank, rank_zone_question, scores, tiers, zones_by_answer
 from cctv.tools import TOOLS, Finder
 from cctv.zones import choose_zones, zone_question, zones_by_human
 
@@ -529,7 +529,7 @@ class RankSearch(AgentSearch):
         cam = self._zone_next(s)
         raw = s["zones_raw"][cam]
         if raw["unsure"]:
-            q = zone_question(raw, cam, s["prompt"], self.finder.zone_files[cam], self.zones_dir)
+            q = rank_zone_question(raw, cam, s["prompt"], self.finder.zone_files[cam], self.zones_dir)
             return {"question": {"kind": "zone", "camera": cam, **q}}
         return self._set_zone(s, cam, {**raw, "by": "model"})
 
@@ -559,6 +559,10 @@ class RankSearch(AgentSearch):
             if a[0] == 2:
                 return {"question": None, "status": "stopped"}
             return {"question": None, "budget_until": len(self._sent()) + self._budget(s)}
+        if q["kind"] == "zone":  # 선택지에 겹친 쌍이 더 있다
+            a = interrupt({k: q[k] for k in ("text", "options", "multi", "default")})
+            cam = q["camera"]
+            return {"question": None, **self._set_zone(s, cam, zones_by_answer(s["zones_raw"][cam], self.finder.zone_files[cam], a))}
         return super().human(s)
 
     def after_human(self, s: State) -> str:

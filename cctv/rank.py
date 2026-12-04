@@ -7,8 +7,9 @@
 """
 
 from cctv.search import COCO_CLASSES, video_of
-from cctv.zones import track_zones
+from cctv.zones import track_cells, zone_pairs, zone_question
 
+ZONE_WEIGHTS = ("zone_main", "zone_path", "zone_overlap")
 MAX_WEIGHT = 10  # 0~5로는 장소 하나가 다른 조건의 합을 넘을 수 없어 넓혔다
 FLAGS = ("motion", "light", "static")  # 원하는 값이 true/false인 조건
 
@@ -27,6 +28,8 @@ RANK_SYSTEM = (
     "- zone_main: the object was in a zone where the event itself happens.\n"
     "- zone_path: the object was in a zone people or vehicles would use to get there and leave, "
     "where the thing might still be visible because the event itself may not be captured.\n"
+    "- zone_overlap: the object was in the cells shared by a chosen pair of zones (for example the part "
+    "of a path right next to a place).\n"
     "For motion, light and static, want says which value is wanted. "
     "A weight is how much the condition matters compared with the other conditions; "
     "the weighted sum sets the order, so give a large weight to what matters most. "
@@ -34,7 +37,9 @@ RANK_SYSTEM = (
     "If the request does not depend on a place (it could be seen anywhere on screen), "
     "give zone_main and zone_path weight 0. "
     "For each camera choose zones: main as few as the request allows, path the ways in and out; "
-    "a zone is in at most one group. confident: false if you are not sure which zones the place "
+    "a zone is in at most one group. overlap: choose pairs only when the place in the request is the "
+    "border of two zones (for example the path next to a place); otherwise leave it empty and give "
+    "zone_overlap weight 0. confident: false if you are not sure which zones the place "
     "in the request means, or if no zone fits it. "
     "subject: what is searched for, a short Korean noun. attributes: the conditions in the request "
     "about the subject, short Korean phrases keeping the request's own words; leave out places. "
@@ -58,12 +63,15 @@ def rank_schema(zone_files: dict) -> dict:
         **{k: _obj({"want": {"type": "boolean"}, "weight": _weight()}) for k in FLAGS},
         "zone_main": _obj({"weight": _weight()}),
         "zone_path": _obj({"weight": _weight()}),
+        "zone_overlap": _obj({"weight": _weight()}),
     }
     if zone_files:
         cams = {}
         for cam, zf in zone_files.items():
             names = {"type": "array", "items": {"type": "string", "enum": [z["name"] for z in zf["zones"]]}}
-            cams[cam] = _obj({"main": names, "path": names, "confident": {"type": "boolean"}})
+            pairs = [x["name"] for x in zone_pairs(zf)]
+            pair = {"type": "array", "items": {"type": "string", "enum": pairs} if pairs else {"type": "string"}}
+            cams[cam] = _obj({"main": names, "path": names, "overlap": pair, "confident": {"type": "boolean"}})
         props["zones"] = _obj(cams)
     props |= {"subject": {"type": "string"}, "attributes": {"type": "array", "items": {"type": "string"}},
               "reason": {"type": "string"}}
@@ -71,9 +79,12 @@ def rank_schema(zone_files: dict) -> dict:
 
 
 def rank_messages(prompt: str, zone_files: dict) -> list[dict]:
-    zones = "\n".join(
-        f"[{cam}]\n" + "\n".join(f"- {z['name']}: {z['desc']}" for z in zf["zones"]) for cam, zf in zone_files.items()
-    )
+    def listing(zf: dict) -> str:
+        pairs = zone_pairs(zf)
+        text = "\n".join(f"- {z['name']}: {z['desc']}" for z in zf["zones"])
+        return text + ("\nOverlapping pairs:\n" + "\n".join(f"- {x['name']}" for x in pairs) if pairs else "")
+
+    zones = "\n".join(f"[{cam}]\n{listing(zf)}" for cam, zf in zone_files.items())
     user = (f"Zones per camera:\n{zones}\n\n" if zone_files else "No zones.\n\n") + f"요청: {prompt}"
     return [{"role": "system", "content": RANK_SYSTEM}, {"role": "user", "content": user}]
 
@@ -100,22 +111,24 @@ def read_plan(a: dict, zone_files: dict) -> dict:
     for k in FLAGS:
         c = a.get(k) or {}
         plan[k] = {"want": bool(c.get("want")), "weight": _clip(c.get("weight"))}
-    for k in ("zone_main", "zone_path"):
+    for k in ZONE_WEIGHTS:
         plan[k] = {"weight": _clip((a.get(k) or {}).get("weight"))}
     reason = str(a.get("reason", "")).strip()
-    place = plan["zone_main"]["weight"] + plan["zone_path"]["weight"] > 0
+    place = sum(plan[k]["weight"] for k in ZONE_WEIGHTS) > 0
     zones = {}
     for cam, zf in zone_files.items():
         names = [z["name"] for z in zf["zones"]]
+        pairs = [x["name"] for x in zone_pairs(zf)]
         c = (a.get("zones") or {}).get(cam) or {}
         main = [n for n in dict.fromkeys(c.get("main") or []) if n in names]
         path = [n for n in dict.fromkeys(c.get("path") or []) if n in names and n not in main]
+        overlap = [n for n in dict.fromkeys(c.get("overlap") or []) if n in pairs]
         if not place:
-            zones[cam] = {"zones": names, "path": [], "all": True, "reason": reason, "unsure": False}
+            zones[cam] = {"zones": names, "path": [], "overlap": [], "all": True, "reason": reason, "unsure": False}
             continue
-        every = not main or len(main) == len(names)
-        zones[cam] = {"zones": names if every else main, "path": [] if every else path, "all": every,
-                      "reason": reason, "unsure": every or not c.get("confident", True)}
+        every = len(main) == len(names) or not (main or overlap)  # 고른 곳이 없거나 "전부"면 사람에게 묻는다
+        zones[cam] = {"zones": names if every else main, "path": [] if every else path, "overlap": overlap,
+                      "all": every, "reason": reason, "unsure": every or not c.get("confident", True)}
     plan["zones"] = zones
     plan["subject"] = str(a.get("subject", "")).strip()
     plan["attributes"] = [x for x in dict.fromkeys(str(x).strip() for x in a.get("attributes") or []) if x]
@@ -131,7 +144,7 @@ def plan_rank(llm, prompt: str, zone_files: dict) -> dict:
 
 def scores(finder, plan: dict, zones: dict) -> dict:
     """사진 → 점수. zones: 카메라 → 정해진 구역(사람이 고쳤을 수 있다). 구역 파일이 없는 카메라는 구역 점수가 없다."""
-    w = {k: plan[k]["weight"] for k in ("classes", "near", *FLAGS, "zone_main", "zone_path")}
+    w = {k: plan[k]["weight"] for k in ("classes", "near", *FLAGS, *ZONE_WEIGHTS)}
     track_score: dict[str, int] = {}
     for tid, t in finder.tracks.items():
         s = w["classes"] * (t.cls in plan["classes"]["want"])
@@ -140,9 +153,14 @@ def scores(finder, plan: dict, zones: dict) -> dict:
         s += w["static"] * (t.static == plan["static"]["want"])
         cam = finder.camera_of.get(video_of(tid))
         z = zones.get(cam)
-        if z and not z["all"] and cam in finder.zone_files:
-            hit = track_zones(t.boxes, finder.zone_files[cam])
-            s += w["zone_main"] * bool(hit & set(z["zones"])) + w["zone_path"] * bool(hit & set(z["path"]))
+        if z and cam in finder.zone_files:
+            zf = finder.zone_files[cam]
+            cells = track_cells(t.boxes, zf)
+            zc = {x["name"]: set(x["cells"]) for x in [*zf["zones"], *zone_pairs(zf)]}
+            touch = lambda names: any(cells & zc[n] for n in names)  # noqa: E731
+            if not z["all"]:  # "전부"면 사건이 난 곳 점수는 모두 같아 더하지 않는다
+                s += w["zone_main"] * touch(z["zones"])
+            s += w["zone_path"] * touch(z["path"]) + w["zone_overlap"] * touch(z.get("overlap", []))
         track_score[tid] = s
     near = set(plan["near"]["want"])
     out = {}
@@ -167,3 +185,26 @@ def tiers(finder, score: dict) -> list[tuple[int, list]]:
             seen[v] = nth[tid] + 1
         out.append((s, sorted(by[s], key=lambda p: (nth[p[0]], video_of(p[0]), ts[p[0]].start_ms, p[0], p[1]))))
     return out
+
+
+def rank_zone_question(choice: dict, camera: str, prompt: str, zone_file: dict, zones_dir) -> dict:
+    """사람에게 물을 글과 선택지: 구역 이름들 뒤에 겹친 쌍 이름들. 고른 구역은 사건이 난 곳, 고른 쌍은 겹친 부분."""
+    q = zone_question(choice, camera, prompt, zone_file, zones_dir)
+    names, pairs = q["options"], [x["name"] for x in zone_pairs(zone_file)]
+    default = [] if choice["all"] else q["default"]
+    default += [len(names) + pairs.index(n) for n in choice.get("overlap", [])]
+    text = q["text"].replace("어느 구역을 볼까요?", "어느 구역(또는 겹친 부분)을 볼까요?")
+    if choice.get("overlap"):
+        text += f"\n모델이 고른 겹친 부분: {', '.join(choice['overlap'])}"
+    return {"text": text, "options": [*names, *pairs], "multi": True, "default": default or None}
+
+
+def zones_by_answer(choice: dict, zone_file: dict, answer: list[int]) -> dict:
+    """사람이 고른 번호들 → 정해진 구역. 오가는 길은 모델이 고른 그대로(고른 구역은 뺀다)."""
+    names, pairs = [z["name"] for z in zone_file["zones"]], [x["name"] for x in zone_pairs(zone_file)]
+    main = [names[i] for i in answer if i < len(names)]
+    overlap = [pairs[i - len(names)] for i in answer if len(names) <= i < len(names) + len(pairs)]
+    every = len(main) == len(names)
+    path = [] if every else [n for n in choice.get("path", []) if n not in main]
+    return {**choice, "zones": names if every else main, "path": path, "overlap": overlap,
+            "all": every, "unsure": False, "by": "human"}

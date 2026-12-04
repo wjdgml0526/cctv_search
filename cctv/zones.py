@@ -316,15 +316,33 @@ def box_cells(box: tuple[float, float, float, float], size: tuple[int, int], p: 
     return {f"{chr(65 + r)}{c + 1}" for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)}
 
 
-def track_zones(boxes, zone_file: dict) -> set[str]:
-    """트랙 박스 기록 [(ms, x1, y1, x2, y2)] 중 하나라도 겹친 칸이 속한 구역 이름들."""
+def track_cells(boxes, zone_file: dict) -> set[str]:
+    """트랙 박스 기록 [(ms, x1, y1, x2, y2)] 중 하나라도 겹친 칸들."""
     cols, rows = zone_file["grid"]
     p = ZoneParams(cols=cols, rows=rows)
     size = tuple(zone_file["frame_size"])
     cells: set[str] = set()
     for _, *b in boxes:
         cells |= box_cells(b, size, p)
+    return cells
+
+
+def track_zones(boxes, zone_file: dict) -> set[str]:
+    """트랙 박스 기록 중 하나라도 겹친 칸이 속한 구역 이름들."""
+    cells = track_cells(boxes, zone_file)
     return {z["name"] for z in zone_file["zones"] if cells & set(z["cells"])}
+
+
+def zone_pairs(zone_file: dict) -> list[dict]:
+    """칸이 겹치는 두 구역의 쌍들 [{"name", "zones", "cells"}]. 겹친 칸이 없는 쌍은 뺀다.
+    세 구역 이상 겹친 부분은 따로 두지 않는다(2026-12-04 사용자)."""
+    zs, out = zone_file["zones"], []
+    for i, a in enumerate(zs):
+        for b in zs[i + 1:]:
+            cells = sorted(set(a["cells"]) & set(b["cells"]))
+            if cells:
+                out.append({"name": f"{a['name']} ∩ {b['name']}", "zones": [a["name"], b["name"]], "cells": cells})
+    return out
 
 
 CHOOSE_SYSTEM = (

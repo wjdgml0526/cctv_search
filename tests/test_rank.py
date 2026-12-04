@@ -10,6 +10,19 @@ from cctv.batch import writer
 from cctv.live import LiveRun
 from cctv.rank import read_plan, scores, tiers
 from cctv.tools import Finder
+from cctv.zones import zone_pairs
+
+# 통로와 수거장이 B1 칸에서 겹친다
+ZO = {
+    "grid": [8, 6],
+    "frame_size": [1920, 1080],
+    "zones": [
+        {"name": "통로", "desc": "", "cells": ["A1", "A2", "B1"]},
+        {"name": "수거장", "desc": "", "cells": ["B1", "B2"]},
+    ],
+}
+PAIR = "통로 ∩ 수거장"
+IN_PAIR, IN_BIN = (10, 200, 50, 250), (250, 200, 300, 250)
 
 
 def plan_answer(**kw):
@@ -39,12 +52,12 @@ class PlanLLM:
 
 
 class RankEnv:
-    def __init__(self, tmp, tracks, answer=None, scores=None, answers=(), zones=True, **kw):
+    def __init__(self, tmp, tracks, answer=None, scores=None, answers=(), zones=True, zf=ZF, **kw):
         tmp.mkdir(exist_ok=True)
         for i, t in enumerate(tracks):
             for g in t.grids:
                 Path(g).write_bytes(b"%03d" % i)
-        self.tmp, self.tracks, self.kw, self.zones = tmp, tracks, kw, zones
+        self.tmp, self.tracks, self.kw, self.zones, self.zf = tmp, tracks, kw, zones, zf
         self.api, self.llm = FakeLive(scores), PlanLLM(answer or plan_answer())
         self.answers, self.asked = list(answers), []
         self.st_path = tmp / "s.state.json"
@@ -52,7 +65,7 @@ class RankEnv:
 
     def build(self):
         run = LiveRun(self.api, self.state, self.st_path, None, log=lambda *a: None, **self.kw)
-        zf, cam = ({"CAM": ZF}, {"v": "CAM"}) if self.zones else ({}, {})
+        zf, cam = ({"CAM": self.zf}, {"v": "CAM"}) if self.zones else ({}, {})
         f = Finder(self.tracks, zf, cam, self.tmp)
         return RankSearch(self.llm, f, run, writer(self.tracks, self.tmp / "r.json"), self.tmp)
 
@@ -93,14 +106,27 @@ def test_read_plan_place_does_not_matter_or_is_unsure():
     assert read_plan({}, {})["classes"] == {"want": [], "weight": 0}
 
 
+def test_zone_pairs_keep_only_overlapping_pairs():
+    assert zone_pairs(ZO) == [{"name": PAIR, "zones": ["통로", "수거장"], "cells": ["B1"]}]
+    assert zone_pairs(ZF) == []
+
+
+def test_read_plan_overlap_alone_is_a_choice():
+    a = plan_answer(zone_overlap={"weight": 6}, zones={"CAM": {"main": [], "path": [], "overlap": [PAIR, "없는 쌍"], "confident": True}})
+    z = read_plan(a, {"CAM": ZO})["zones"]["CAM"]
+    assert z["overlap"] == [PAIR] and z["zones"] == [] and not z["all"] and not z["unsure"]
+    z = read_plan(plan_answer(zones={"CAM": {"main": [], "path": [], "overlap": [PAIR]}}), {"CAM": ZO})["zones"]["CAM"]
+    assert z["overlap"] == [] and z["all"]  # 장소가 상관없으면 쌍도 버린다
+
+
 # ---------- 점수와 순서 ----------
 
 
-def _finder(tmp, ts, zones=True):
+def _finder(tmp, ts, zones=True, zf=ZF):
     for t in ts:
         for g in t.grids:
             Path(g).write_bytes(b"i")
-    return Finder(ts, {"CAM": ZF} if zones else {}, {"v": "CAM"} if zones else {}, tmp)
+    return Finder(ts, {"CAM": zf} if zones else {}, {"v": "CAM"} if zones else {}, tmp)
 
 
 def test_scores_add_weights_of_met_conditions(tmp_path):
@@ -124,6 +150,16 @@ def test_zone_weights_and_light_wanted(tmp_path):
     p = read_plan(plan_answer(classes={"want": [], "weight": 0}, light={"want": True, "weight": 5}), {"CAM": ZF})
     by = {tid: v for (tid, _), v in scores(f, p, p["zones"]).items()}
     assert max(by, key=by.get) == "v-000-4"  # 빛을 찾는 요청이면 빛 변화가 먼저
+
+
+def test_overlap_weight_is_added_only_inside_the_pair(tmp_path):
+    ts = [_t(tmp_path, 1, box=IN_PAIR), _t(tmp_path, 2, box=IN_BIN), _t(tmp_path, 3, box=PATH)]
+    f = _finder(tmp_path, ts, zf=ZO)
+    a = plan_answer(zone_main={"weight": 10}, zone_overlap={"weight": 6},
+                    zones={"CAM": {"main": ["수거장"], "path": [], "overlap": [PAIR], "confident": True}})
+    p = read_plan(a, {"CAM": ZO})
+    by = {tid: v for (tid, _), v in scores(f, p, p["zones"]).items()}
+    assert by == {"v-000-1": 7 + 10 + 6, "v-000-2": 7 + 10, "v-000-3": 7}
 
 
 def test_near_is_per_photo(tmp_path):
@@ -187,6 +223,18 @@ def test_unsure_zone_is_asked_once_and_used(tmp_path):
     assert "어느 구역" in e.asked[0][0] and st["zones_chosen"]["CAM"]["by"] == "human"
     assert st["zones_chosen"]["CAM"]["zones"] == ["길"] and e.sent_tracks()[0] == "v-000-2"
     assert e.llm.calls == 1
+
+
+def test_human_can_pick_a_pair(tmp_path):
+    ts = [_t(tmp_path, 1, box=IN_BIN), _t(tmp_path, 2, box=IN_PAIR)]
+    a = plan_answer(zone_main={"weight": 10}, zone_overlap={"weight": 6},
+                    zones={"CAM": {"main": ["수거장"], "path": [], "overlap": [], "confident": False}})
+    e = RankEnv(tmp_path, ts, answer=a, answers=[2], zf=ZO)  # 0 통로, 1 수거장, 2 겹친 쌍
+    st = e.go()
+    assert "겹친 부분" in e.asked[0][0] and e.asked[0][1] == ["통로", "수거장", PAIR]
+    z = st["zones_chosen"]["CAM"]
+    assert z["by"] == "human" and z["overlap"] == [PAIR] and z["zones"] == [] and not z["all"]
+    assert e.sent_tracks()[0] == "v-000-2"
 
 
 def test_sure_zone_is_not_asked(tmp_path):
