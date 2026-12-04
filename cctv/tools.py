@@ -192,6 +192,10 @@ class Finder:
             out = {p for p in out if self.tracks[p[0]].moved == (moving == "moving")}
         return {p for p in out if self._near(p, set(near))} if near else out
 
+    def near(self, p: Photo, classes: set[str]) -> bool:
+        """사진이 담는 시간 안에 이 클래스의 다른 물체가 옆에 잡혔는가(정렬 검색의 near 조건)."""
+        return self._near(p, classes)
+
     def _near(self, p: Photo, classes: set[str]) -> bool:
         t = self.tracks[p[0]]
         s, e = self.span(p) or (t.start_ms, t.end_ms)

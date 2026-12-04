@@ -1,0 +1,169 @@
+"""후보 정렬 검색(--rank): terra가 한 번 조건·가중치·구역을 답하고, 사진마다 맞은 조건의 가중치를 더해 줄 세운다.
+
+툴로 후보를 고르면 툴 결과를 합집합으로만 합쳐, 요청에 맞는 조건이 겹치는 후보를 먼저 볼 수 없었다.
+정렬도 프롬프트와 상관없이 늘 같았다. 그래서 1단계 결과(클래스, 차분, 정지, 빛, 구역, 옆 물체)를
+조건으로 보고, 요청마다 terra가 정한 가중치의 합으로 순서를 정한다(2026-12-04 결정, 볼트 노트
+"후보 정렬 설계"). 빼는 후보는 없고, 점수가 같으면 영상마다 번갈아 시각 순으로 본다.
+"""
+
+from cctv.search import COCO_CLASSES, video_of
+from cctv.zones import track_zones
+
+MAX_WEIGHT = 10  # 0~5로는 장소 하나가 다른 조건의 합을 넘을 수 없어 넓혔다
+FLAGS = ("motion", "light", "static")  # 원하는 값이 true/false인 조건
+
+RANK_SYSTEM = (
+    "You plan a search of fixed CCTV footage. Each candidate is one tracked object with facts from "
+    "preprocessing. The candidates are judged one by one by a paid vision model, highest score first, "
+    "until the user finds what the request describes. Nothing is thrown away; the order only decides "
+    "what is seen first. A candidate's score is the sum of the weights of the conditions it meets.\n"
+    "Conditions (weight 0 to 10; 0 means the condition does not matter for this request):\n"
+    "- classes: the detector (YOLO, COCO classes) labeled the object as one of these classes.\n"
+    "- near: the detector saw an object of one of these classes touching it at the same time "
+    "(for example something carried).\n"
+    "- motion: the background difference saw real movement there (not only a change of light).\n"
+    "- light: only the brightness changed there (lamps, headlights, flashing lights).\n"
+    "- static: the object stayed in the same place (for example a parked car).\n"
+    "- zone_main: the object was in a zone where the event itself happens.\n"
+    "- zone_path: the object was in a zone people or vehicles would use to get there and leave, "
+    "where the thing might still be visible because the event itself may not be captured.\n"
+    "For motion, light and static, want says which value is wanted. "
+    "A weight is how much the condition matters compared with the other conditions; "
+    "the weighted sum sets the order, so give a large weight to what matters most. "
+    "The detector can miss or mislabel objects, especially small or dark ones. "
+    "If the request does not depend on a place (it could be seen anywhere on screen), "
+    "give zone_main and zone_path weight 0. "
+    "For each camera choose zones: main as few as the request allows, path the ways in and out; "
+    "a zone is in at most one group. confident: false if you are not sure which zones the place "
+    "in the request means, or if no zone fits it. "
+    "subject: what is searched for, a short Korean noun. attributes: the conditions in the request "
+    "about the subject, short Korean phrases keeping the request's own words; leave out places. "
+    "reason: one sentence in Korean."
+)
+
+
+def _weight() -> dict:
+    return {"type": "integer", "minimum": 0, "maximum": MAX_WEIGHT}
+
+
+def _obj(props: dict) -> dict:
+    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+
+
+def rank_schema(zone_files: dict) -> dict:
+    classes = {"type": "array", "items": {"type": "string", "enum": COCO_CLASSES}}
+    props = {
+        "classes": _obj({"want": classes, "weight": _weight()}),
+        "near": _obj({"want": classes, "weight": _weight()}),
+        **{k: _obj({"want": {"type": "boolean"}, "weight": _weight()}) for k in FLAGS},
+        "zone_main": _obj({"weight": _weight()}),
+        "zone_path": _obj({"weight": _weight()}),
+    }
+    if zone_files:
+        cams = {}
+        for cam, zf in zone_files.items():
+            names = {"type": "array", "items": {"type": "string", "enum": [z["name"] for z in zf["zones"]]}}
+            cams[cam] = _obj({"main": names, "path": names, "confident": {"type": "boolean"}})
+        props["zones"] = _obj(cams)
+    props |= {"subject": {"type": "string"}, "attributes": {"type": "array", "items": {"type": "string"}},
+              "reason": {"type": "string"}}
+    return _obj(props)
+
+
+def rank_messages(prompt: str, zone_files: dict) -> list[dict]:
+    zones = "\n".join(
+        f"[{cam}]\n" + "\n".join(f"- {z['name']}: {z['desc']}" for z in zf["zones"]) for cam, zf in zone_files.items()
+    )
+    user = (f"Zones per camera:\n{zones}\n\n" if zone_files else "No zones.\n\n") + f"요청: {prompt}"
+    return [{"role": "system", "content": RANK_SYSTEM}, {"role": "user", "content": user}]
+
+
+def _clip(w) -> int:
+    try:
+        return max(0, min(MAX_WEIGHT, int(w)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def read_plan(a: dict, zone_files: dict) -> dict:
+    """terra의 답을 정리한다. 가중치는 0~10으로 자르고, 없는 클래스·구역 이름은 버린다.
+
+    zones: 카메라 → choose_zones와 같은 형식({"zones", "path", "all", "reason", "unsure"}).
+    장소가 상관없으면(구역 가중치가 모두 0) 모든 구역을 고른 것으로 두고 묻지 않는다.
+    구역 가중치가 있는데 확신이 없거나 사건이 난 곳을 고르지 않았으면 unsure로 사람에게 묻는다.
+    """
+    a = a or {}
+    plan: dict = {}
+    for k in ("classes", "near"):
+        c = a.get(k) or {}
+        plan[k] = {"want": [x for x in dict.fromkeys(c.get("want") or []) if x in COCO_CLASSES], "weight": _clip(c.get("weight"))}
+    for k in FLAGS:
+        c = a.get(k) or {}
+        plan[k] = {"want": bool(c.get("want")), "weight": _clip(c.get("weight"))}
+    for k in ("zone_main", "zone_path"):
+        plan[k] = {"weight": _clip((a.get(k) or {}).get("weight"))}
+    reason = str(a.get("reason", "")).strip()
+    place = plan["zone_main"]["weight"] + plan["zone_path"]["weight"] > 0
+    zones = {}
+    for cam, zf in zone_files.items():
+        names = [z["name"] for z in zf["zones"]]
+        c = (a.get("zones") or {}).get(cam) or {}
+        main = [n for n in dict.fromkeys(c.get("main") or []) if n in names]
+        path = [n for n in dict.fromkeys(c.get("path") or []) if n in names and n not in main]
+        if not place:
+            zones[cam] = {"zones": names, "path": [], "all": True, "reason": reason, "unsure": False}
+            continue
+        every = not main or len(main) == len(names)
+        zones[cam] = {"zones": names if every else main, "path": [] if every else path, "all": every,
+                      "reason": reason, "unsure": every or not c.get("confident", True)}
+    plan["zones"] = zones
+    plan["subject"] = str(a.get("subject", "")).strip()
+    plan["attributes"] = [x for x in dict.fromkeys(str(x).strip() for x in a.get("attributes") or []) if x]
+    plan["reason"] = reason
+    return plan
+
+
+def plan_rank(llm, prompt: str, zone_files: dict) -> dict:
+    """terra를 한 번 불러(글만) 조건·가중치·구역을 받는다."""
+    a = llm.json(rank_messages(prompt, zone_files), rank_schema(zone_files), max_tokens=3000)
+    return read_plan(a, zone_files)
+
+
+def scores(finder, plan: dict, zones: dict) -> dict:
+    """사진 → 점수. zones: 카메라 → 정해진 구역(사람이 고쳤을 수 있다). 구역 파일이 없는 카메라는 구역 점수가 없다."""
+    w = {k: plan[k]["weight"] for k in ("classes", "near", *FLAGS, "zone_main", "zone_path")}
+    track_score: dict[str, int] = {}
+    for tid, t in finder.tracks.items():
+        s = w["classes"] * (t.cls in plan["classes"]["want"])
+        s += w["motion"] * ((t.group in (1, 3) and not t.light) == plan["motion"]["want"])
+        s += w["light"] * (t.light == plan["light"]["want"])
+        s += w["static"] * (t.static == plan["static"]["want"])
+        cam = finder.camera_of.get(video_of(tid))
+        z = zones.get(cam)
+        if z and not z["all"] and cam in finder.zone_files:
+            hit = track_zones(t.boxes, finder.zone_files[cam])
+            s += w["zone_main"] * bool(hit & set(z["zones"])) + w["zone_path"] * bool(hit & set(z["path"]))
+        track_score[tid] = s
+    near = set(plan["near"]["want"])
+    out = {}
+    for p in finder.photos:
+        out[p] = track_score[p[0]] + (w["near"] * finder.near(p, near) if w["near"] and near else 0)
+    return out
+
+
+def tiers(finder, score: dict) -> list[tuple[int, list]]:
+    """[(점수, 사진들)], 높은 점수부터. 같은 점수 안에서는 영상마다 번갈아(영상 안 몇 번째 트랙인지), 시각 순."""
+    by: dict[int, list] = {}
+    for p in sorted(score):
+        by.setdefault(score[p], []).append(p)
+    out = []
+    for s in sorted(by, reverse=True):
+        ts = finder.tracks
+        tids = sorted({tid for tid, _ in by[s]}, key=lambda tid: (video_of(tid), ts[tid].start_ms, tid))
+        nth, seen = {}, {}
+        for tid in tids:
+            v = video_of(tid)
+            nth[tid] = seen.get(v, 0)
+            seen[v] = nth[tid] + 1
+        out.append((s, sorted(by[s], key=lambda p: (nth[p[0]], video_of(p[0]), ts[p[0]].start_ms, p[0], p[1]))))
+    return out

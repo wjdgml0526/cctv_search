@@ -4,6 +4,8 @@
     uv run python -m scripts.search_run "무거운 물건을 들고 가는 사람" --tracks cache/tracks/2018-*.json
     # OpenAI(대상·조건 판단, 0~100 점수):
     uv run --env-file .env python -m scripts.search_run "..." --tracks ... --model gpt-6.1-terra
+    # 정렬 검색(terra가 조건·가중치·구역을 한 번 답하고 점수 높은 후보부터 판단):
+    uv run --env-file .env python -m scripts.search_run "..." --tracks ... --model gpt-6.1-terra --rank --zones cache/zones_terra
 
 판단 하나가 끝날 때마다 한 줄씩 출력하고 `<결과>.jsonl`에 덧붙인다.
 끝나면 점수 순으로 정렬한 `<결과>.json`을 저장한다.
@@ -93,6 +95,47 @@ def run_agent_search(state_path: Path, tracks, md_top: int) -> None:
           f"{'일반 API' if live else 'Batch'} 입력 {b['prompt_tokens']:,}·출력 {b['completion_tokens']:,}토큰 → {out.with_suffix('.md')}", flush=True)
 
 
+def run_rank_search(state_path: Path, tracks, md_top: int) -> None:
+    from openai import OpenAI
+
+    from cctv.agent import Finder, RankSearch, run_rank
+    from cctv.ask import ask
+    from cctv.batch import writer
+    from cctv.live import LiveRun
+
+    state = json.loads(state_path.read_text())
+    base = str(state_path).removesuffix(".state.json")
+    out, zones_dir = Path(base + ".json"), Path(state["zones_dir"] or ".")
+    zone_files, camera_of = {}, {}
+    if state["zones_dir"]:
+        from cctv.search import video_of
+        from cctv.zones import load_zone_maps
+
+        camera_of, zone_files = load_zone_maps(zones_dir, {video_of(t.id) for t in tracks})
+    finder = Finder(tracks, zone_files, camera_of, sheets=True)
+    run = LiveRun(OpenAI(), state, state_path, ask, limit=state["limit"], prepare=finder.prepare)
+    search_ = RankSearch(LLM(OPENAI, state["model"]), finder, run, writer(tracks, out, md_top), zones_dir)
+    st = run_rank(search_, Path(base + ".sqlite"), ask)
+    p, b = st["usage"]["plan"], st["usage"][run.usage_key]
+    print(f"[{st['prompt']}] 끝: {st['status']}, {len(st['answers'])}장 판단, 조건 받기 {p['calls']}회 "
+          f"(입력 {p['prompt_tokens']:,}·출력 {p['completion_tokens']:,}토큰), "
+          f"일반 API 입력 {b['prompt_tokens']:,}·출력 {b['completion_tokens']:,}토큰 → {out.with_suffix('.md')}", flush=True)
+
+
+def start_rank(args, tracks) -> None:
+    from cctv.agent import new_rank_state
+    from cctv.batch import save_state
+
+    for prompt in args.prompt:
+        state = new_rank_state(prompt, args.model, args.threshold)
+        state |= {"tracks_files": [str(f) for f in args.tracks], "limit": args.limit,
+                  "zones_dir": str(args.zones) if args.zones else None}
+        path = Path(str(result_path(prompt, Path("outputs/rank")).with_suffix("")) + ".state.json")
+        save_state(path, state)
+        print(f"[{prompt}] 상태 {path}", flush=True)
+        run_rank_search(path, tracks, args.md_top)
+
+
 def start_agent(args, tracks) -> None:
     from cctv.agent import new_state
     from cctv.batch import save_state
@@ -110,6 +153,8 @@ def start_agent(args, tracks) -> None:
 def resume_batch(state_path: Path, md_top: int) -> None:
     state = json.loads(state_path.read_text())
     files = state["tracks_files"]
+    if state.get("rank"):
+        return run_rank_search(state_path, [t for f in files for t in load_tracks(Path(f))], md_top)
     if state.get("agent"):
         return run_agent_search(state_path, [t for f in files for t in load_tracks(Path(f))], md_top)
     run_batch(state_path, [t for f in files for t in load_tracks(Path(f))], md_top)
@@ -145,9 +190,11 @@ def main() -> None:
     ap.add_argument("prompt", nargs="*")
     ap.add_argument("--tracks", type=Path, nargs="+")
     ap.add_argument("--batch", action="store_true", help="OpenAI Batch API로 300장씩 판단한다(--model 필요)")
-    ap.add_argument("--limit", type=int, default=0, help="--batch·--agent: 모두 합쳐 이 장수까지만(0이면 제한 없음)")
-    ap.add_argument("--resume", type=Path, help="--batch·--agent: 상태 파일(.batch.json, .state.json)에서 이어 하기")
+    ap.add_argument("--limit", type=int, default=0, help="--batch·--agent·--rank: 모두 합쳐 이 장수까지만(0이면 제한 없음)")
+    ap.add_argument("--resume", type=Path, help="--batch·--agent·--rank: 상태 파일(.batch.json, .state.json)에서 이어 하기")
     ap.add_argument("--agent", action="store_true", help="에이전트가 툴로 후보를 골라 일반 API로 판단한다(--model 필요)")
+    ap.add_argument("--rank", action="store_true",
+                    help="terra가 조건·가중치·구역을 한 번 답하고, 점수 높은 후보부터 일반 API로 판단한다(--model 필요)")
     ap.add_argument("--action-length", action="store_true",
                     help="--batch: 모델이 답한 행동 길이에 맞춰 격자 사진을 새로 만든다")
     ap.add_argument("--workers", type=int, default=8)
@@ -165,12 +212,16 @@ def main() -> None:
         ap.error("prompt와 --tracks가 필요하다(--resume이 아니면)")
     if args.agent and (not args.model or args.batch or args.action_length):
         ap.error("--agent에는 --model이 필요하고, --batch·--action-length와 함께 쓰지 않는다")
+    if args.rank and (not args.model or args.agent or args.batch or args.action_length):
+        ap.error("--rank에는 --model이 필요하고, --agent·--batch·--action-length와 함께 쓰지 않는다")
     if args.action_length and not args.batch:
         ap.error("--action-length는 --batch와 함께 쓴다")
     if args.batch and not args.model:
         ap.error("--batch에는 --model이 필요하다")
 
     tracks = [t for f in args.tracks for t in load_tracks(f)]
+    if args.rank:
+        return start_rank(args, tracks)
     if args.agent:
         return start_agent(args, tracks)
     llm = LLM(OPENAI, args.model) if args.model else LLM()

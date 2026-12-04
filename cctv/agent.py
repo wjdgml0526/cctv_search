@@ -29,6 +29,7 @@ from langgraph.types import Command, interrupt
 from langsmith.run_helpers import tracing_context
 
 from cctv.batch import BatchRun, save_scenes
+from cctv.rank import plan_rank, scores, tiers
 from cctv.tools import TOOLS, Finder
 from cctv.zones import choose_zones, zone_question, zones_by_human
 
@@ -62,9 +63,11 @@ class State(TypedDict, total=False):
     budget_until: int  # 사람이 허락한 누적 장수. 이 안에서는 다시 묻지 않는다
     question: dict | None
     status: str
+    tier: int | None  # 정렬 검색: 지금 보는 점수 묶음 번호. None이면 아직 구역을 정하는 중
 
 
 class AgentSearch:
+    SKIP = "이 후보는 보내지 않기"  # 장수를 물을 때 두 번째 선택지
     def __init__(self, chat, zone_llm, finder: Finder, run: BatchRun, write, zones_dir: Path):
         """chat: 툴이 묶인 LangChain 채팅 모델. zone_llm: 구역을 고르는 LLM. write(state) → 결과 경로."""
         self.chat, self.zone_llm, self.finder, self.run, self.write = chat, zone_llm, finder, run, write
@@ -165,7 +168,7 @@ class AgentSearch:
             n = self._budget(s)
             why = s["call"]["args"].get("reason", "")
             text = f"지금까지 {total}장을 봤습니다. {n}장을 더 보낼까요? (약 {n * self.run.usd_per_grid:.2f}달러) {why}".strip()
-            return self._ask("budget", text, ["보내기", "이 후보는 보내지 않기", "그만"])
+            return self._ask("budget", text, ["보내기", self.SKIP, "그만"])
         return {}
 
     def send(self, s: State) -> dict:
@@ -490,6 +493,129 @@ class AgentSearch:
         return {"call": {k: v for k, v in s["call"].items() if k != "skip"}}
 
 
+class RankSearch(AgentSearch):
+    """정렬 검색(--rank, cctv/rank.py): terra가 한 번 조건·가중치·구역을 답하고, 점수 높은 묶음부터 판단한다.
+
+    판단 단계(gate → send → wait → review → maybe → show)는 에이전트 검색과 같다. 에이전트의 judge 호출
+    자리에 점수 묶음이 들어가서, 30장 나누기·다시 보기·이어 하기 기록이 묶음마다 따로 남는다.
+    묶음을 다 보고 다시 볼 장면도 없으면(또는 사람이 "없다"면) 다음 묶음으로 내려간다.
+    중간에 조건을 고치지 않는다. 구역 고르기는 조건 받기와 같은 호출에서 한다.
+    """
+
+    SKIP = "이 묶음은 건너뛰기"
+
+    def __init__(self, llm, finder: Finder, run: BatchRun, write, zones_dir: Path):
+        super().__init__(None, llm, finder, run, write, zones_dir)
+        self._tiers = None
+
+    def plan(self, s: State) -> dict:
+        """terra 한 번(글만). 이어 할 때는 저장한 답을 쓴다."""
+        if not self.st.get("plan"):
+            cams = self.finder.cameras(self.finder.photos)
+            before = dict(self.zone_llm.usage)
+            plan = plan_rank(self.zone_llm, s["prompt"], {c: self.finder.zone_files[c] for c in cams})
+            u, used = self.st["usage"]["plan"], self.zone_llm.usage_since(before)
+            u["calls"] += used["calls"]
+            u["prompt_tokens"] += used["prompt_tokens"]
+            u["completion_tokens"] += used["completion_tokens"]
+            self.st["plan"] = plan
+            subject = plan["subject"] or s["prompt"]
+            self.st["query"] = {"targets": [], "question": s["prompt"], "subject": subject, "attributes": plan["attributes"]}
+            self.run.save()
+        return {"zones_raw": self.st["plan"]["zones"]}
+
+    def zones(self, s: State) -> dict:
+        """카메라 하나씩: 헷갈리면 사람에게 묻고, 아니면 terra가 고른 대로 둔다."""
+        cam = self._zone_next(s)
+        raw = s["zones_raw"][cam]
+        if raw["unsure"]:
+            q = zone_question(raw, cam, s["prompt"], self.finder.zone_files[cam], self.zones_dir)
+            return {"question": {"kind": "zone", "camera": cam, **q}}
+        return self._set_zone(s, cam, {**raw, "by": "model"})
+
+    def report(self, s: State) -> dict:
+        """다음 점수 묶음. 이미 판단한 사진은 뺀다. 남은 묶음이 없으면 못 찾은 것으로 끝낸다."""
+        sent = self._sent()
+        if self.run.limit and len(sent) >= self.run.limit:
+            return {"status": "limit"}
+        ts = self._tier_list(s)
+        k = -1 if s.get("tier") is None else s["tier"]
+        while (k := k + 1) < len(ts):
+            score, photos = ts[k]
+            queue = [[p[0], self.finder.grid(p)] for p in photos if self.finder.grid(p) not in sent]
+            if queue:
+                why = f"(점수 {score}점 묶음, {k + 1}/{len(ts)}번째)"
+                call = {"id": f"t{k}", "name": "judge", "args": {"reason": why}}
+                self.run.log(f"{k + 1}번째 묶음: {score}점, {len(queue)}장")
+                return {"tier": k, "queue": queue, "part": 0, "sent": 0, "denied": 0, "call": call}
+        return {"status": "not_found"}
+
+    def human(self, s: State) -> dict:
+        q = s["question"]
+        if q["kind"] == "budget":
+            a = interrupt({k: q[k] for k in ("text", "options", "multi", "default")})
+            if a[0] == 1:  # 이 묶음은 보내지 않고 다음 묶음으로
+                return {"question": None, "queue": []}
+            if a[0] == 2:
+                return {"question": None, "status": "stopped"}
+            return {"question": None, "budget_until": len(self._sent()) + self._budget(s)}
+        return super().human(s)
+
+    def after_human(self, s: State) -> str:
+        if s.get("status"):
+            return "finish"
+        if s.get("tier") is None:
+            return "zones" if self._zone_next(s) else "report"
+        c = s.get("call") or {}
+        if c.get("resend"):
+            return "resend_mark"
+        if c.get("skip"):
+            return "skip_failed"
+        if not s.get("queue"):
+            return "maybe" if s.get("sent") else "report"
+        return "gate"
+
+    def tier_summary(self, s: State) -> list[tuple[int, int]]:
+        """[(점수, 장수)]. 보여 주기용."""
+        return [(score, len(ps)) for score, ps in self._tier_list(s)]
+
+    def _tier_list(self, s: State) -> list:
+        if self._tiers is None:
+            self._tiers = tiers(self.finder, scores(self.finder, self.st["plan"], s["zones"]))
+        return self._tiers
+
+    def _zone_next(self, s: State) -> str | None:
+        return next((c for c in s["zones_raw"] if c not in s["zones"]), None)
+
+    def build(self, checkpointer):
+        g = StateGraph(State)
+        for n in ("plan", "zones", "report", "gate", "send", "wait", "resend", "review", "maybe", "show", "human", "finish"):
+            g.add_node(n, getattr(self, n))
+        g.add_node("resend_mark", lambda s: {"call": {k: v for k, v in s["call"].items() if k != "resend"}})
+        g.add_node("skip_failed", self._skip_failed)
+        g.add_edge(START, "plan")
+        g.add_conditional_edges("plan", lambda s: "zones" if self._zone_next(s) else "report")
+        g.add_conditional_edges("zones", self._ask_or(lambda s: "zones" if self._zone_next(s) else "report"))
+        g.add_conditional_edges("report", self._ask_or("gate"))
+        g.add_conditional_edges("gate", self._ask_or(lambda s: "send" if self._next(s) else "maybe"))
+        g.add_edge("send", "wait")
+        g.add_conditional_edges("wait", self._ask_or(self._after_wait))
+        g.add_edge("resend_mark", "resend")
+        g.add_edge("resend", "wait")
+        g.add_conditional_edges("skip_failed", self._after_wait)
+        g.add_conditional_edges("review", self._ask_or(lambda s: "gate" if s["queue"] else "maybe"))
+        g.add_conditional_edges("maybe", self._ask_or(self._after_maybe))
+        g.add_edge("show", "human")
+        g.add_conditional_edges("human", self.after_human)
+        g.add_edge("finish", END)
+        return g.compile(checkpointer=checkpointer)
+
+
+def new_rank_state(prompt: str, model: str, threshold: float) -> dict:
+    """정렬 검색 상태. 에이전트 검색 상태에 rank 표시와 terra의 답(plan)을 더한다."""
+    return new_state(prompt, model, threshold) | {"rank": True, "plan": None}
+
+
 def _minus(span: list[float], seen: list) -> list[tuple[float, float]]:
     """span에서 seen과 겹치는 시간을 뺀 나머지."""
     out = [tuple(span)]
@@ -530,18 +656,28 @@ def new_state(prompt: str, model: str, threshold: float) -> dict:
 
 def run_agent(search: AgentSearch, db: Path, ask) -> dict:
     """처음이면 시작하고, 이미 있으면 멈춘 곳에서 이어 한다. ask(text, options, multi, default) → 번호들."""
+    prompt = search.st["prompt"]
+    return _run(search, db, ask, {**_FIRST, "prompt": prompt, "messages": [first_message(prompt, [], {})]})
+
+
+def run_rank(search: "RankSearch", db: Path, ask) -> dict:
+    """정렬 검색을 시작하거나 멈춘 곳에서 이어 한다."""
+    return _run(search, db, ask, {**_FIRST, "prompt": search.st["prompt"], "tier": None})
+
+
+_FIRST = {
+    "messages": [], "history": [], "defs": {}, "zones_raw": {}, "zones": {}, "thinks": 0, "call": None,
+    "queue": [], "part": 0, "sent": 0, "denied": 0, "budget_until": 0, "question": None, "status": "",
+}
+
+
+def _run(search, db: Path, ask, first: dict) -> dict:
     conn = sqlite3.connect(db, check_same_thread=False)
     try:
         app = search.build(SqliteSaver(conn))
         snap = app.get_state(CONFIG)
-        prompt = search.st["prompt"]
         with tracing_context(enabled=False):
             if not snap.values:
-                first = {
-                    "prompt": prompt, "messages": [first_message(prompt, [], {})], "history": [], "defs": {},
-                    "zones_raw": {}, "zones": {}, "thinks": 0, "call": None, "queue": [], "part": 0, "sent": 0,
-                    "denied": 0, "budget_until": 0, "question": None, "status": "",
-                }
                 app.invoke(first, CONFIG)
             elif snap.next and not snap.interrupts:
                 app.invoke(None, CONFIG)
