@@ -15,6 +15,7 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
 - zones: 카메라별 구역(이름 목록, 만든 날짜, 그림 경로). 작업자가 구역 폴더를 훑어 채운다.
 - zone_jobs: 구역 다시 만들기 하나 = 한 줄. 웹이 넣고 작업자가 한 번에 하나씩 돌린다.
 - searches: 검색 하나 = 한 줄. 웹이 queued로 넣고, 작업자가 running으로 바꿔 가져간다.
+  도는 동안 작업자가 상태 파일을 읽어 본 장수·기준 이상 장수·토큰·답을 기다리는 질문을 적는다.
 """
 
 import json
@@ -113,9 +114,24 @@ CREATE TABLE IF NOT EXISTS searches (
     error       TEXT,
     created_at  TEXT NOT NULL,
     started_at  TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+    judged      INTEGER NOT NULL DEFAULT 0,  -- 판단한 사진 수(다시 본 촘촘한 사진은 세지 않는다)
+    hits        INTEGER NOT NULL DEFAULT 0,  -- 점수 기준 이상인 사진 수
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,  -- 화면에 보여 주지 않는 사용량 기록
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    asking      TEXT                -- 답을 기다리는 질문 파일. 없으면 NULL
 );
 """
+
+# 처음 만든 표에 나중에 더한 칸: (표, 칸, 정의)
+ADDED_COLUMNS = [
+    ("videos", "deleting", "INTEGER NOT NULL DEFAULT 0"),
+    ("searches", "judged", "INTEGER NOT NULL DEFAULT 0"),
+    ("searches", "hits", "INTEGER NOT NULL DEFAULT 0"),
+    ("searches", "prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("searches", "completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("searches", "asking", "TEXT"),
+]
 
 
 def now() -> str:
@@ -140,8 +156,9 @@ def _migrate(con: sqlite3.Connection) -> None:
     if "ready" not in cols:
         # 이 칸이 생기기 전의 videos는 전처리가 끝난 영상만 담았다
         con.execute("ALTER TABLE videos ADD COLUMN ready INTEGER NOT NULL DEFAULT 1")
-    if "deleting" not in cols:
-        con.execute("ALTER TABLE videos ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0")
+    for table, col, decl in ADDED_COLUMNS:
+        if col not in {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 @contextmanager
@@ -537,6 +554,26 @@ def running_searches(con: sqlite3.Connection) -> list[dict]:
 def update_search(con: sqlite3.Connection, search_id: int, **fields) -> None:
     cols = ", ".join(f"{k} = ?" for k in fields)
     con.execute(f"UPDATE searches SET {cols} WHERE id = ?", (*fields.values(), search_id))
+
+
+def list_searches(con: sqlite3.Connection) -> list[dict]:
+    """검색 목록 순서: 답 필요 → 실행 중·대기 중 → 나머지는 최근 것부터."""
+    rows = con.execute(
+        """SELECT * FROM searches ORDER BY
+               CASE WHEN status = 'running' AND asking IS NOT NULL THEN 0
+                    WHEN status IN ('running', 'queued') THEN 1 ELSE 2 END,
+               id DESC"""
+    )
+    return [_search(r) for r in rows]
+
+
+def resume_search(con: sqlite3.Connection, search_id: int) -> bool:
+    """오류로 멈춘 검색을 다시 줄 세운다. 상태 파일이 있으면 작업자가 멈춘 곳부터 이어 간다."""
+    return con.execute(
+        """UPDATE searches SET status = 'queued', error = NULL, result = NULL, finished_at = NULL, asking = NULL
+           WHERE id = ? AND status = 'error'""",
+        (search_id,),
+    ).rowcount == 1
 
 
 def has_pending(con: sqlite3.Connection) -> bool:

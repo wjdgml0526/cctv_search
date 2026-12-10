@@ -70,9 +70,10 @@ def test_start_resumes_with_stdin_closed(tmp_path, monkeypatch):
             seen["cmd"], seen["kw"] = cmd, kw
 
     monkeypatch.setattr(search_job.subprocess, "Popen", FakePopen)
-    search_job.start({"state_path": "s.state.json", "log_path": str(tmp_path / "s.log")})
+    search_job.start({"id": 7, "state_path": "s.state.json", "log_path": str(tmp_path / "s.log")})
     assert seen["cmd"] == [sys.executable, "-m", "scripts.search_run", "--resume", "s.state.json"]
     assert seen["kw"]["stdin"] == search_job.subprocess.DEVNULL
+    assert seen["kw"]["env"]["CCTV_ASK_DIR"] == str(Path("outputs/ask/7"))  # 검색마다 질문 폴더를 나눈다
 
 
 @pytest.mark.parametrize("rc, status, expect", [
@@ -316,3 +317,47 @@ def test_delete_retries_later_when_files_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "remove_files", fail)
     worker.delete_videos(con)
     assert db.get_video(con, "000000")["deleting"] == 1
+
+
+def test_progress_reads_state_and_question(tmp_path):
+    from cctv.ask import put_answer
+
+    st = tmp_path / "s.state.json"
+    write(st, {"threshold": 0.5, "answers": {"0": {"p": 0.9}, "1": {"p": 0.2}, "2": {}, "3": {"p": 0.7}},
+               "scenes": [{"dense": [3]}],
+               "usage": {"plan": {"calls": 1, "prompt_tokens": 100, "completion_tokens": 10},
+                         "live": {"prompt_tokens": 1000, "completion_tokens": 50}}})
+    s = {"id": 3, "state_path": str(st)}
+    assert search_job.progress(s, tmp_path / "ask") == {
+        "asking": None, "judged": 3, "hits": 2, "prompt_tokens": 1100, "completion_tokens": 60}
+    q = tmp_path / "ask" / "3" / "20261210-090000-abcdef.json"
+    write(q, {"text": "?", "options": ["a"], "multi": False, "default": None})
+    write(tmp_path / "ask" / "4" / "other.json", {})  # 다른 검색의 질문은 보지 않는다
+    assert search_job.progress(s, tmp_path / "ask")["asking"] == str(q)
+    put_answer(q, [0])
+    assert search_job.progress(s, tmp_path / "ask")["asking"] is None
+    assert search_job.progress({"id": 3, "state_path": None}, tmp_path / "ask") == {"asking": None}
+
+
+def test_check_searches_records_progress_then_outcome(tmp_path, monkeypatch):
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000")])
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    s = db.claim_search(con)
+    rc = [None]
+
+    class P:
+        def poll(self):
+            return rc[0]
+
+    monkeypatch.setattr(search_job, "progress", lambda s: {"judged": 30, "asking": "q.json"})
+    monkeypatch.setattr(search_job, "outcome", lambda s, r: {"status": "done", "result": "found"})
+    monkeypatch.setattr(db, "claim_search", lambda con: None)
+    procs = {sid: (s, P())}
+    worker.check_searches(con, procs)
+    got = db.get_search(con, sid)
+    assert (got["status"], got["judged"], got["asking"]) == ("running", 30, "q.json")
+    rc[0] = 0
+    worker.check_searches(con, procs)
+    got = db.get_search(con, sid)
+    assert (got["status"], got["result"], got["asking"]) == ("done", "found", None) and not procs

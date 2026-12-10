@@ -184,3 +184,12 @@ def test_is_uploaded(tmp_path):
     assert db.is_uploaded(str(up / "CH02-1" / "CH02.avi"), up)
     assert not db.is_uploaded(str(up), up)
     assert not db.is_uploaded(str(tmp_path / "000000" / "CH02.avi"), up)
+
+
+def test_resume_only_errored_search(con):
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    assert not db.resume_search(con, sid)
+    db.update_search(con, sid, status="error", error="망가짐", result="running", state_path="a.state.json")
+    assert db.resume_search(con, sid)
+    s = db.claim_search(con)
+    assert s["id"] == sid and s["state_path"] == "a.state.json" and s["error"] is None

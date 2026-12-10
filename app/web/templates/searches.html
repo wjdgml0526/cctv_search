@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{% if asking %}(답 필요) {% endif %}검색 · cctv_search{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>검색</h1>
+  <a class="button" href="/searches/new">새 검색</a>
+</div>
+{% include "_searches_table.html" %}
+{% endblock %}

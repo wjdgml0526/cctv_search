@@ -23,5 +23,4 @@ app.include_router(uploads.router)
 
 @app.get("/")
 def home() -> RedirectResponse:
-    # 검색 목록(화면 1)을 만들기 전까지는 새 검색으로 보낸다
-    return RedirectResponse("/searches/new")
+    return RedirectResponse("/searches")

@@ -33,7 +33,7 @@ def test_group_videos_by_camera_and_day():
 
 def test_home_goes_to_new_search(client):
     r = client.get("/", follow_redirects=False)
-    assert r.headers["location"] == "/searches/new"
+    assert r.headers["location"] == "/searches"
 
 
 def test_new_search_lists_videos(client):
@@ -161,3 +161,35 @@ def test_delete_warns_uploaded_original(client):
     with db.opened() as con:
         db.upsert_videos(con, [video("up1") | {"source": str(db.UPLOAD_DIR / "up1.avi")}])
     assert "올린 원본 파일까지" in client.get("/videos").text
+
+
+def test_search_list_order_states_and_resume(client):
+    from datetime import datetime
+
+    with db.opened() as con:
+        a = db.add_search(con, "끝난 검색", ["000000"], 0, 0.5)
+        b = db.add_search(con, "멈춘 검색", ["000000"], 300, 0.5)
+        c = db.add_search(con, "질문 있는 검색", ["000000", "010000", "G336clip"], 300, 0.5)
+        d = db.add_search(con, "도는 검색", ["000000"], 0, 0.5)
+        db.update_search(con, a, status="done", result="not_found", judged=120, hits=2)
+        db.update_search(con, b, status="error", error="종료 코드 1\nTraceback\nopenai.AuthenticationError: 키가 틀림")
+        db.update_search(con, c, status="running", asking="outputs/ask/3/q.json", judged=30, started_at=datetime(2026, 12, 10, 9, 5).isoformat())
+        db.update_search(con, d, status="running")
+    page = client.get("/searches").text
+    assert page.index("질문 있는 검색") < page.index("도는 검색") < page.index("멈춘 검색") < page.index("끝난 검색")
+    assert "<title>(답 필요) 검색" in page and "답 필요" in page and "실행 중" in page
+    assert "끝남 · 못 찾음" in page and "120 / 제한 없음" in page and "30 / 300" in page
+    assert ">CH02 · 11-03 00:00–02:00<" in page and ">G336 · 03-07 11:10–12:10<" in page and "12-10 09:05" in page
+    assert "openai.AuthenticationError: 키가 틀림" in page and "/searches/2/resume" in page
+    assert 'hx-trigger="every 3s"' in page and "달러" not in page and "비용" not in page
+    client.post(f"/searches/{b}/resume")
+    with db.opened() as con:
+        s = db.get_search(con, b)
+    assert s["status"] == "queued" and s["error"] is None
+
+
+def test_home_and_menu_go_to_search_list(client):
+    assert client.get("/", follow_redirects=False).headers["location"] == "/searches"
+    page = client.get("/searches")
+    assert "아직 검색이 없습니다" in page.text and 'href="/searches/new"' in page.text
+    assert "every 3s" not in page.text

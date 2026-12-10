@@ -2,15 +2,17 @@
 
 터미널에서 돌면 그 자리에서 번호를 받는다. 백그라운드면 질문을 outputs/ask/<id>.json에 쓰고
 <id>.answer.json이 생길 때까지 기다린다(답하기: python -m scripts.answer). 기다리는 동안 돈은 들지 않는다.
+질문 폴더는 CCTV_ASK_DIR로 바꾼다. 웹 작업자는 검색마다 outputs/ask/<검색 번호>/를 줘서 어느 검색의 질문인지 안다.
 """
 
 import json
+import os
 import sys
 import time
 import uuid
 from pathlib import Path
 
-ASK_DIR = Path("outputs/ask")
+ASK_DIR = Path(os.environ.get("CCTV_ASK_DIR", "outputs/ask"))
 
 
 def parse_numbers(text: str, n: int, multi: bool) -> list[int] | None:
@@ -60,9 +62,10 @@ def ask(text: str, options: list[str], multi: bool = False, default: list[int] |
     return json.loads(answer.read_text())
 
 
-def pending() -> list[Path]:
+def pending(ask_dir: Path | None = None) -> list[Path]:
+    """답을 기다리는 질문. 검색마다 나눈 하위 폴더까지 본다."""
     return [
-        p for p in sorted(ASK_DIR.glob("*.json"))
+        p for p in sorted((ask_dir or ASK_DIR).rglob("*.json"))
         if not p.name.endswith(".answer.json") and not p.with_suffix(".answer.json").exists()
     ]
 

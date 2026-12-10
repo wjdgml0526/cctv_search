@@ -6,6 +6,10 @@
     <strong>{{ labels.get(s.status, s.status) }}</strong>
     {% if s.status == "done" and s.result %}· {{ results.get(s.result, s.result) }}{% endif %}
   </p>
+  {% if s.status == "running" and s.asking %}
+  <p class="hint"><strong>답 필요:</strong> 검색이 질문에 답하기를 기다리고 있습니다. 진행 화면이 생기기 전까지는 서버에서
+    <code>uv run python -m scripts.answer</code>로 답해 주세요.</p>
+  {% endif %}
   {% if s.status == "queued" %}
   <p class="hint">작업자가 가져가기를 기다리고 있습니다. 오래 그대로면 작업자가 떠 있는지 확인해 주세요.</p>
   {% endif %}

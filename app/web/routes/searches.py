@@ -1,4 +1,4 @@
-"""새 검색(화면 2)과 시작한 검색의 상태."""
+"""검색 목록(화면 1), 새 검색(화면 2), 시작한 검색의 상태."""
 
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -33,6 +33,87 @@ def group_videos(videos: list[dict]) -> list[dict]:
         {"camera": cam, "days": [{"day": d, "videos": vs} for d, vs in sorted(days.items())]}
         for cam, days in sorted(by_cam.items())
     ]
+
+
+RESULTS = {"found": "찾음", "not_found": "못 찾음", "limit": "최대 장수까지 봄"}
+
+
+def search_state(s: dict) -> tuple[str, str]:
+    """(상태 글, 표시 종류). 표시 종류는 CSS 이름에 쓴다."""
+    if s["status"] == "running":
+        return ("답 필요", "ask") if s["asking"] else ("실행 중", "running")
+    if s["status"] == "queued":
+        return "대기 중", "queued"
+    if s["status"] == "error":
+        return "멈춤(오류)", "error"
+    if s["result"] == "stopped":
+        return "그만둠", "stopped"
+    return f"끝남 · {RESULTS.get(s['result'], s['result'] or '')}".rstrip(" ·"), "done"
+
+
+def videos_label(keys: list[str], videos: dict[str, dict]) -> list[str]:
+    """카메라마다 한 줄 '카메라 · 날짜 시작–끝'. 날짜가 여러 날이면 첫날–끝날. 지운 영상은 이름만."""
+    by_cam: dict[str, list] = defaultdict(list)  # 카메라 → [(시작, 끝)], 시각을 모르는 영상은 빈 목록
+    gone = []
+    for k in keys:
+        v = videos.get(k)
+        if v is None:
+            gone.append(k)
+            continue
+        spans = by_cam[v["camera"]]
+        if v["start_at"]:
+            start = datetime.fromisoformat(v["start_at"])
+            spans.append((start, start + timedelta(minutes=round((v["duration_s"] or 0) / 60))))
+    parts = []
+    for cam, spans in sorted(by_cam.items()):
+        if not spans:
+            parts.append(f"{cam} · 시각 모름")
+            continue
+        a, b = min(s for s, _ in spans), max(e for _, e in spans)
+        when = f"{a:%m-%d %H:%M}–{b:%H:%M}" if a.date() == b.date() else f"{a:%m-%d %H:%M}–{b:%m-%d %H:%M}"
+        parts.append(f"{cam} · {when}")
+    if gone:
+        parts.append(", ".join(gone))
+    return parts
+
+
+def error_line(error: str | None) -> str:
+    """오류 글의 마지막 줄(로그 꼬리의 끝이 보통 원인이다)."""
+    lines = [x.strip() for x in (error or "").splitlines() if x.strip()]
+    return lines[-1] if lines else ""
+
+
+def search_rows(searches: list[dict], videos: dict[str, dict]) -> list[dict]:
+    rows = []
+    for s in searches:
+        state, kind = search_state(s)
+        when = s["started_at"] or s["created_at"]
+        rows.append(s | {
+            "state": state, "kind": kind, "video_label": videos_label(s["videos"], videos),
+            "when": f"{datetime.fromisoformat(when):%m-%d %H:%M}", "why": error_line(s["error"]) if kind == "error" else "",
+        })
+    return rows
+
+
+def _list_context(con) -> dict:
+    rows = search_rows(db.list_searches(con), {v["key"]: v for v in db.list_videos(con)})
+    return {"rows": rows, "active": any(r["status"] in ("queued", "running") for r in rows),
+            "asking": sum(r["kind"] == "ask" for r in rows)}
+
+
+@router.get("/searches", response_class=HTMLResponse)
+def list_page(request: Request):
+    with db.opened() as con:
+        ctx = _list_context(con)
+    return templates.TemplateResponse(request, "searches.html", ctx)
+
+
+@router.get("/searches/table", response_class=HTMLResponse)
+def list_table(request: Request):
+    """도는 검색이 있는 동안 몇 초마다 다시 읽는 표."""
+    with db.opened() as con:
+        ctx = _list_context(con)
+    return templates.TemplateResponse(request, "_searches_table.html", ctx)
 
 
 def _form(request: Request, con, status: int = 200, error: str | None = None, **values) -> HTMLResponse:
@@ -90,6 +171,14 @@ def show_search(request: Request, search_id: int):
     with db.opened() as con:
         s = _search_or_404(con, search_id)
     return templates.TemplateResponse(request, "search_started.html", {"s": s})
+
+
+@router.post("/searches/{search_id}/resume")
+def resume(search_id: int):
+    with db.opened() as con:
+        _search_or_404(con, search_id)
+        db.resume_search(con, search_id)  # 이미 다시 줄 섰으면 아무것도 안 한다
+    return RedirectResponse("/searches", status_code=303)
 
 
 @router.get("/searches/{search_id}/status", response_class=HTMLResponse)

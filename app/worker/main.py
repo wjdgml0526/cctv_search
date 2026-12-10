@@ -78,8 +78,9 @@ def check_searches(con, procs: dict) -> None:
     for sid, (s, p) in list(procs.items()):
         rc = p.poll()
         if rc is None:
+            db.update_search(con, sid, **search_job.progress(s))
             continue
-        fields = search_job.outcome(s, rc) | {"finished_at": db.now()}
+        fields = search_job.progress(s) | search_job.outcome(s, rc) | {"finished_at": db.now(), "asking": None}
         db.update_search(con, sid, **fields)
         print(f"[검색 {sid}] {fields['status']} {fields.get('result') or ''}", flush=True)
         del procs[sid]
