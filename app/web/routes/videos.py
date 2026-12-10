@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app import db
+from app.web.routes.uploads import received
 
 router = APIRouter()
 templates = Jinja2Templates(directory=Path(__file__).parents[1] / "templates")
@@ -58,7 +59,9 @@ def source_groups(sources: list[dict]) -> list[dict]:
 def _context(con) -> dict:
     rows = video_rows(db.list_videos(con), db.prep_jobs_by_video(con))
     sources = db.new_sources(con)
-    return {"rows": rows, "active": any(r["active"] for r in rows),
+    uploads = [u | {"pct": int(received(u["id"]) * 100 / u["size"])} for u in db.uploads_to_show(con)]
+    active = any(r["active"] for r in rows) or any(u["status"] == "uploaded" for u in uploads)
+    return {"rows": rows, "active": active, "uploads": uploads,
             "sources": source_groups(sources), "source_count": len(sources)}
 
 

@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.web.routes import searches, videos
+from app.web.routes import searches, uploads, videos
 
 HERE = Path(__file__).parent
 
@@ -18,6 +18,7 @@ app = FastAPI(title="cctv_search")
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 app.include_router(searches.router)
 app.include_router(videos.router)
+app.include_router(uploads.router)
 
 
 @app.get("/")

@@ -6,6 +6,15 @@
 
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 
+<section class="upload">
+  <label class="upload-btn">
+    영상 올리기
+    <input type="file" id="upload-input" multiple accept=".avi,.mp4,.mkv,.mov,.smi">
+  </label>
+  <span class="hint">영상과 이름이 같은 .smi를 같이 고르면 실제 시각과 카메라를 읽습니다. 끊겨도 이어 올립니다.</span>
+  <ul id="upload-list" class="upload-list"></ul>
+</section>
+
 <details class="pick" {% if error %}open{% endif %}>
   <summary>서버 폴더에서 고르기 <span class="hint">아직 넣지 않은 영상 {{ source_count }}개</span></summary>
   {% if sources %}
@@ -33,4 +42,5 @@
 </details>
 
 {% include "_videos_table.html" %}
+<script src="{{ url_for('static', path='upload.js') }}" defer></script>
 {% endblock %}

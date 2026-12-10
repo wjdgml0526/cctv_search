@@ -192,3 +192,22 @@ def test_check_prep_stops_video_at_error(tmp_path, monkeypatch):
     assert jobs["sweep"]["status"] == "queued"  # 앞 단계가 끝나지 않아 기다린다
     assert db.retry_video(con, "clip") == 1
     assert db.claim_prep_job(con)["stage"] == "motion"
+
+
+def test_zones_skipped_when_camera_has_zones(tmp_path, monkeypatch):
+    from app.worker import prep_job
+
+    con = db.connect(tmp_path / "app.sqlite")
+    tracks, zones = tmp_path / "tracks.json", tmp_path / "zones"
+    tracks.write_text("{}")
+    write(zones / "CH02.json", {})
+    monkeypatch.setattr(search_job, "ZONES_DIR", str(zones))
+    db.set_sources(con, [{"path": "/v/u/CH02.avi", "key": "u", "camera": "CH02", "start_at": None, "size_bytes": 1}])
+    db.register_videos(con, ["/v/u/CH02.avi"])
+    con.execute("UPDATE videos SET tracks_file = ?", (str(tracks),))
+    for j in list(db.prep_jobs_by_video(con)["u"].values())[:4]:
+        db.update_prep_job(con, j["id"], status="done")
+    monkeypatch.setattr(prep_job, "start", lambda job, video: pytest.fail("구역이 있으면 띄우지 않는다"))
+    worker.check_prep(con, {})
+    assert db.prep_jobs_by_video(con)["u"]["zones"]["status"] == "done"
+    assert db.get_video(con, "u")["ready"] == 1

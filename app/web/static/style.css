@@ -86,3 +86,18 @@ button[type=submit].small { color: var(--fg); font-weight: normal; white-space: 
 .st-error { background: var(--danger); color: #fff; }
 .verr { padding: 0 16px 10px; min-width: 760px; }
 .verr summary { cursor: pointer; font-size: 0.8rem; color: var(--danger); }
+
+.upload { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 16px; }
+.upload-btn { font-weight: 600; color: #fff; background: var(--accent); border-radius: 6px; padding: 9px 18px; cursor: pointer; }
+.upload-btn input { display: none; }
+.upload-list { flex-basis: 100%; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.upload-list:empty { display: none; }
+.up { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; font-size: 0.9rem; }
+.up-top { display: flex; justify-content: space-between; gap: 12px; }
+.up-bar { height: 6px; background: #edeef0; border-radius: 3px; margin-top: 8px; }
+.up-bar div { height: 6px; background: var(--accent); border-radius: 3px; width: 0; transition: width 0.3s; }
+.up-error { border-color: var(--danger); }
+.up-error .up-msg { color: var(--danger); }
+.up-done .up-bar div { background: #2e8b57; }
+.uprow { display: grid; grid-template-columns: minmax(180px, 1.6fr) 3fr 90px; gap: 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); font-size: 0.9rem; min-width: 760px; }
+.uprow-error { background: #fbf4f3; }

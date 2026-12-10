@@ -5,6 +5,7 @@
 - 검색 줄: 동시에 MAX_SEARCHES개까지(OpenAI API로 판단해 GPU를 쓰지 않는다).
 - 전처리 줄: 한 번에 하나(GPU를 쓴다). 영상마다 단계(움직임 → 사람·물건 → 합치기 → 사진 → 구역)를 차례로 돈다.
 - 시작할 때와 몇 분마다 cache/와 서버 폴더를 훑어 videos·sources 표를 채운다.
+- 브라우저로 다 올라간 파일은 바로 등록하고 전처리를 줄 세운다.
 - 작업자가 꺼졌다 다시 뜨면 running이던 검색은 상태 파일에서 이어 가고, 하다 만 전처리 단계는 다시 한다.
   그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
 """
@@ -14,7 +15,7 @@ from pathlib import Path
 
 from app import db
 from app.worker import prep_job, search_job
-from app.worker.videos import is_ready, scan, scan_sources
+from app.worker.videos import is_ready, scan, scan_sources, source_info
 
 MAX_SEARCHES = 4
 POLL_S = 2.0
@@ -31,6 +32,20 @@ def sync(con) -> None:
     if added := db.ensure_prep_jobs(con):
         print(f"전처리를 줄 세움: {', '.join(added)}", flush=True)
     print(f"영상 {len(videos)}개(검색 가능 {sum(v['ready'] for v in videos)}개)", flush=True)
+
+
+def register_uploads(con) -> None:
+    """다 올라간 파일을 등록하고 전처리를 줄 세운다. 등록할 수 없으면(이름이 겹침 등) 이유를 남긴다."""
+    for u in con.execute("SELECT * FROM uploads WHERE status = 'uploaded'").fetchall():
+        try:
+            db.add_source(con, source_info(Path(u["path"])))
+            db.register_videos(con, [u["path"]])
+        except (ValueError, OSError) as e:
+            db.update_upload(con, u["id"], status="error", error=str(e))
+            print(f"[업로드] {u['name']} 등록 실패: {e}", flush=True)
+            continue
+        db.update_upload(con, u["id"], status="registered")
+        print(f"[업로드] {u['name']} 등록 → 전처리 줄 세움", flush=True)
 
 
 def launch(con, search: dict):
@@ -79,6 +94,10 @@ def check_prep(con, running: dict) -> None:
     if job is None:
         return
     video = db.get_video(con, job["video_key"])
+    if job["stage"] == "zones" and (Path(search_job.ZONES_DIR) / f"{video['camera']}.json").exists():
+        # 같은 카메라의 구역이 이미 있다. prep_run도 건너뛰지만, 띄우면 키부터 찾으므로 여기서 끝낸다
+        finish_prep(con, job, 0, "")
+        return
     try:
         proc, log = prep_job.start(job, video)
     except Exception as e:  # noqa: BLE001
@@ -97,6 +116,7 @@ def main() -> None:
     searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
     prep: dict = {}
     while True:
+        register_uploads(con)
         check_searches(con, searches)
         check_prep(con, prep)
         if time.monotonic() - scanned > SCAN_EVERY_S:

@@ -1,6 +1,20 @@
 {% set marks = {"done": "끝남", "running": "진행 중", "queued": "기다림", "error": "오류", "none": "—"} %}
 <section id="videos" class="vtable"
   {% if active %}hx-get="/videos/table" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  {% for u in uploads %}
+  <div class="uprow {% if u.status == 'error' %}uprow-error{% endif %}">
+    <span><strong>{{ u.name }}</strong>{% if u.smi_name %} + {{ u.smi_name }}{% endif %}</span>
+    {% if u.status == "uploading" %}
+    <span class="hint">받은 양 {{ u.pct }}% · 올리다 멈췄다면 같은 파일을 다시 고르면 이어 올립니다</span>
+    <form method="post" action="/uploads/{{ u.id }}/cancel"><button type="submit" class="small">취소</button></form>
+    {% elif u.status == "uploaded" %}
+    <span class="hint">다 올렸습니다 · 전처리에 넣는 중</span><span></span>
+    {% else %}
+    <span class="src-why">등록하지 못했습니다: {{ u.error }}</span>
+    <form method="post" action="/uploads/{{ u.id }}/cancel"><button type="submit" class="small">지우기</button></form>
+    {% endif %}
+  </div>
+  {% endfor %}
   {% if rows %}
   <div class="vrow vhead">
     <span>영상</span>
@@ -25,7 +39,7 @@
   {% endfor %}
   {% endif %}
   {% endfor %}
-  {% else %}
-  <p class="empty">아직 넣은 영상이 없습니다. 위의 "서버 폴더에서 고르기"로 넣어 주세요.</p>
+  {% elif not uploads %}
+  <p class="empty">아직 넣은 영상이 없습니다. "영상 올리기"나 "서버 폴더에서 고르기"로 넣어 주세요.</p>
   {% endif %}
 </section>

@@ -10,10 +10,10 @@ import os
 from collections import defaultdict
 from pathlib import Path
 
+from app.db import VIDEO_EXT
 from cctv.video import camera_key, start_time_or_none, video_key
 
 ROOTS = [Path(p) for p in os.environ.get("CCTV_VIDEO_ROOTS", "/hdd/data/cctv_data:/hdd/data/meva/videos").split(":") if p]
-VIDEO_EXT = {".avi", ".mp4", ".mkv", ".mov"}
 
 
 def is_ready(tracks_file: Path, camera: str, zones_dir: Path) -> bool:
@@ -54,16 +54,17 @@ def scan_sources(roots: list[Path] = ROOTS) -> list[dict]:
     by_key = defaultdict(list)
     for p in files:
         by_key[video_key(p)].append(p)
-    out = []
-    for p in files:
-        key, start = video_key(p), start_time_or_none(p)
-        same = [str(q) for q in by_key[key] if q != p]
-        out.append({
-            "path": str(p),
-            "key": key,
-            "camera": camera_key(p),
-            "start_at": start.isoformat() if start else None,
-            "size_bytes": p.stat().st_size,
-            "conflict": f"같은 이름({key})의 파일이 또 있다: {', '.join(same)}" if same else None,
-        })
-    return out
+    return [source_info(p, [q for q in by_key[video_key(p)] if q != p]) for p in files]
+
+
+def source_info(p: Path, same: list[Path] = ()) -> dict:
+    """sources 표 한 줄. same: 영상 이름이 같은 다른 파일들."""
+    key, start = video_key(p), start_time_or_none(p)
+    return {
+        "path": str(p),
+        "key": key,
+        "camera": camera_key(p),
+        "start_at": start.isoformat() if start else None,
+        "size_bytes": p.stat().st_size,
+        "conflict": f"같은 이름({key})의 파일이 또 있다: {', '.join(map(str, same))}" if same else None,
+    }

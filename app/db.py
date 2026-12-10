@@ -9,6 +9,8 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
   작업자가 cache/를 훑어 채우고, 영상 관리에서 고른 영상은 웹이 ready=0으로 넣는다(웹은 cache/를 읽지 않는다).
 - sources: 작업자가 서버 폴더에서 찾은 영상 파일. 영상 관리의 "서버 폴더에서 고르기" 목록이다.
 - prep_jobs: 영상 하나의 전처리 단계 하나 = 한 줄. 앞 단계가 끝난 것만 작업자가 가져간다.
+- uploads: 브라우저로 올리는 영상 하나 = 한 줄. 웹이 조각을 받아 다 받으면 uploaded로 바꾸고,
+  작업자가 영상을 등록해 registered로 바꾼다.
 - searches: 검색 하나 = 한 줄. 웹이 queued로 넣고, 작업자가 running으로 바꿔 가져간다.
 """
 
@@ -24,6 +26,8 @@ DB_PATH = Path(os.environ.get("CCTV_DB", "data/app.sqlite"))
 
 # 전처리 단계(scripts.prep_run의 단계 이름). 구역까지 끝나야 전처리가 끝난 것이다
 PREP_STAGES = ("motion", "sweep", "candidates", "track", "zones")
+# 영상 파일로 보는 확장자(서버 폴더 훑기, 업로드)
+VIDEO_EXT = (".avi", ".mp4", ".mkv", ".mov")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -55,6 +59,18 @@ CREATE TABLE IF NOT EXISTS prep_jobs (
     error       TEXT,
     created_at  TEXT NOT NULL,
     started_at  TEXT,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS uploads (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,      -- 올린 파일 이름
+    size        INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,      -- 이름·크기·수정 시각. 같은 파일을 다시 고르면 이어 올린다
+    smi_name    TEXT,               -- 같이 올린 smi 파일 이름(없으면 NULL)
+    path        TEXT NOT NULL,      -- 다 받으면 둘 영상 경로
+    status      TEXT NOT NULL,      -- uploading / uploaded / registered / error / canceled
+    error       TEXT,
+    created_at  TEXT NOT NULL,
     finished_at TEXT
 );
 CREATE TABLE IF NOT EXISTS searches (
@@ -213,6 +229,54 @@ def register_videos(con: sqlite3.Connection, paths: list[str]) -> list[str]:
             )
             added.append(s["key"])
     return added
+
+
+def add_source(con: sqlite3.Connection, source: dict) -> None:
+    """한 파일만 sources에 넣는다(다 올라간 파일을 바로 등록할 때)."""
+    con.execute(
+        """INSERT INTO sources (path, key, camera, start_at, size_bytes, conflict, found_at)
+           VALUES (:path, :key, :camera, :start_at, :size_bytes, :conflict, :found_at)
+           ON CONFLICT (path) DO UPDATE SET key = excluded.key, camera = excluded.camera,
+               start_at = excluded.start_at, size_bytes = excluded.size_bytes, conflict = excluded.conflict""",
+        {"conflict": None} | source | {"found_at": now()},
+    )
+
+
+# --- uploads ---
+
+
+def find_upload(con: sqlite3.Connection, fingerprint: str) -> dict | None:
+    """같은 파일로 올리다 만 업로드."""
+    row = con.execute(
+        "SELECT * FROM uploads WHERE fingerprint = ? AND status = 'uploading' ORDER BY created_at DESC LIMIT 1",
+        (fingerprint,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def add_upload(con: sqlite3.Connection, upload: dict) -> None:
+    con.execute(
+        """INSERT INTO uploads (id, name, size, fingerprint, smi_name, path, status, created_at)
+           VALUES (:id, :name, :size, :fingerprint, :smi_name, :path, 'uploading', :created_at)""",
+        {"smi_name": None} | upload | {"created_at": now()},
+    )
+
+
+def get_upload(con: sqlite3.Connection, upload_id: str) -> dict | None:
+    row = con.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def update_upload(con: sqlite3.Connection, upload_id: str, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    con.execute(f"UPDATE uploads SET {cols} WHERE id = ?", (*fields.values(), upload_id))
+
+
+def uploads_to_show(con: sqlite3.Connection) -> list[dict]:
+    """영상 관리에 보일 업로드: 올리다 멈춤, 등록 기다림, 등록 실패."""
+    return [dict(r) for r in con.execute(
+        "SELECT * FROM uploads WHERE status IN ('uploading', 'uploaded', 'error') ORDER BY created_at"
+    )]
 
 
 # --- prep_jobs ---
