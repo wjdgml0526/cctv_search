@@ -130,7 +130,7 @@ def test_photo_failure_is_resent_only_when_told(tmp_path, answer, sent):
 def test_budget_is_asked_once_per_auto_limit_at_live_price(tmp_path):
     e = LiveEnv(tmp_path, 100, answers=[0, 0, 0], auto_limit=30, chunk=10)
     assert e.go()["status"] == "not_found" and len(e.asked) == 3
-    assert "30장을 더" in e.asked[0] and "0.04달러" in e.asked[0] and "10장을 더" in e.asked[2]
+    assert "30장을 더" in e.asked[0] and "달러" not in e.asked[0] and "10장을 더" in e.asked[2]
     e = LiveEnv(tmp_path / "b", 100, answers=[2], auto_limit=30, chunk=10)
     assert e.go()["status"] == "stopped" and len(e.api.sent) == 30
 

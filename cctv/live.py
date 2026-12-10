@@ -16,9 +16,6 @@ PHOTO_ERRORS = (BadRequestError, UnprocessableEntityError)
 
 
 class LiveRun(BatchRun):
-    # 물을 때 보여 주는 어림값(입력 $1·출력 $5 / 100만 토큰). 960×800 격자는 장당 약 0.0018달러였고(2026-12-02 실측),
-    # 원본 크기 사진은 MEVA 사람 사진 전부로 계산하면 장당 약 0.0012달러다(2026-12-04)
-    usd_per_grid = 0.0012
     usage_key = "live"
     dense = True
 

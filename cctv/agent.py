@@ -167,7 +167,7 @@ class AgentSearch:
         if total + n > max(self.run.auto_limit, s.get("budget_until", 0)):
             n = self._budget(s)
             why = s["call"]["args"].get("reason", "")
-            text = f"지금까지 {total}장을 봤습니다. {n}장을 더 보낼까요? (약 {n * self.run.usd_per_grid:.2f}달러) {why}".strip()
+            text = f"지금까지 {total}장을 봤습니다. {n}장을 더 보낼까요? {why}".strip()
             return self._ask("budget", text, ["보내기", self.SKIP, "그만"])
         return {}
 
@@ -194,8 +194,7 @@ class AgentSearch:
             self.run.wait(c)
         bad = self.run.failed(c)
         if bad and not c.get("handled"):
-            cost = f"약 {len(bad) * self.run.usd_per_grid:.2f}달러"
-            return self._ask("failed", f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요? ({cost})", ["다시 보내기", "건너뛰기"])
+            return self._ask("failed", f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요?", ["다시 보내기", "건너뛰기"])
         return {}
 
     def resend(self, s: State) -> dict:

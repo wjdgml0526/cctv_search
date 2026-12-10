@@ -32,8 +32,6 @@ from cctv.track import Track
 from cctv.zones import choose_zones, confirm_zones
 
 DONE = ("completed", "expired", "failed", "cancelled")
-# 2026-12-02 실측(판단 150회, 입력 $1·출력 $5 / 100만 토큰)의 절반. 물을 때 보여 주는 어림값
-USD_PER_GRID = 0.0009
 
 
 def save_state(path: Path, state: dict) -> None:
@@ -123,7 +121,6 @@ def request_line(state: dict, i: int) -> str:
 
 
 class BatchRun:
-    usd_per_grid = USD_PER_GRID
     usage_key = "batch"
     dense = False  # 애매한 장면을 촘촘히 다시 보는지. Batch는 너무 오래 걸려 하지 않는다
 
@@ -226,14 +223,14 @@ class BatchRun:
                 bad = self.failed(c)
                 c["handled"] = True
                 self.save()
-                if self.ask(f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요? (약 {len(bad) * self.usd_per_grid:.2f}달러)",
+                if self.ask(f"판단 {len(bad)}장이 실패했습니다. 다시 보낼까요?",
                             ["다시 보내기", "건너뛰기"])[0] == 0:
                     self.submit(bad, resend=True)
                     continue
             idx = next_chunk(st, self.chunk, self.limit)
             judged = sum(len(x["idx"]) for x in st["chunks"] if not x.get("resend"))
             rest = len(st["items"]) - judged
-            after = f"다음 묶음 {len(idx)}장, 약 {len(idx) * self.usd_per_grid:.2f}달러. 남은 후보 {rest}장"
+            after = f"다음 묶음 {len(idx)}장. 남은 후보 {rest}장"
             shift = zone_shift(st, idx)
             if shift:
                 after += f". 여기부터는 {shift}입니다"

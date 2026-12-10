@@ -1,6 +1,6 @@
 {% set zjob = {"queued": "다시 만들기 기다림", "running": "다시 만드는 중", "error": "다시 만들기 실패", "done": ""} %}
 <h2 class="zones-title">카메라별 구역</h2>
-<p class="hint zones-hint">검색은 이 구역 이름으로 후보 점수를 매깁니다. 다시 만들면 terra를 한 번 부릅니다(약 10원).</p>
+<p class="hint zones-hint">검색은 이 구역 이름으로 후보 점수를 매깁니다. 다시 만들면 terra가 구역을 새로 나눕니다.</p>
 <div class="zones">
   {% for c in cards %}
   <section class="zcard {% if not c.zone %}zcard-none{% endif %}">
@@ -31,7 +31,7 @@
       <p class="hint">이 카메라 영상으로 도는 검색이 있어, 끝난 뒤 다시 만들 수 있습니다.</p>
       {% elif c.can_build %}
       <form method="post" action="/zones/{{ c.camera }}/rebuild"
-            data-confirm="{{ c.camera }} 구역을 terra로 다시 나눕니다(약 10원). 지금 구역은 보관해 둡니다. 할까요?">
+            data-confirm="{{ c.camera }} 구역을 다시 나눕니다. 지금 구역은 보관해 둡니다. 할까요?">
         <button type="submit" class="small">{{ "다시 만들기" if c.zone else "만들기" }}</button>
       </form>
       {% endif %}
