@@ -1,0 +1,131 @@
+import sqlite3
+
+import pytest
+
+from app import db
+
+
+def video(key, camera="CH02", start="2026-11-03T00:00:00"):
+    return {"key": key, "camera": camera, "source": f"/hdd/{key}/CH02.avi", "start_at": start,
+            "duration_s": 3598.9, "tracks_file": f"cache/candidates/{key}/tracks.json"}
+
+
+@pytest.fixture
+def con(tmp_path):
+    c = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(c, [video("000000"), video("010000", start="2026-11-03T01:00:00")])
+    yield c
+    c.close()
+
+
+def test_upsert_videos_updates_existing(con):
+    db.upsert_videos(con, [video("000000", camera="CH03")])
+    vs = db.list_videos(con)  # 카메라 → 시작 시각 순
+    assert [(v["key"], v["camera"]) for v in vs] == [("010000", "CH02"), ("000000", "CH03")]
+
+
+def test_add_search_records_tracks_in_order(con):
+    sid = db.add_search(con, "물건을 내려놓는 사람", ["010000", "000000", "010000"], 0, 0.5)
+    s = db.get_search(con, sid)
+    assert s["status"] == "queued"
+    assert s["videos"] == ["010000", "000000"]
+    assert s["tracks"] == ["cache/candidates/010000/tracks.json", "cache/candidates/000000/tracks.json"]
+
+
+def test_add_search_rejects_unknown_video(con):
+    with pytest.raises(ValueError, match="999999"):
+        db.add_search(con, "x", ["000000", "999999"], 0, 0.5)
+    assert con.execute("SELECT count(*) FROM searches").fetchone()[0] == 0
+
+
+def test_claim_takes_oldest_queued_once(con):
+    a = db.add_search(con, "a", ["000000"], 0, 0.5)
+    b = db.add_search(con, "b", ["000000"], 0, 0.5)
+    assert db.claim_search(con)["id"] == a
+    assert db.claim_search(con)["id"] == b
+    assert db.claim_search(con) is None
+    assert [s["id"] for s in db.running_searches(con)] == [a, b]
+
+
+def test_claim_from_two_connections_never_shares(tmp_path):
+    path = tmp_path / "app.sqlite"
+    one, two = db.connect(path), db.connect(path)
+    db.upsert_videos(one, [video("000000")])
+    db.add_search(one, "a", ["000000"], 0, 0.5)
+    got = [db.claim_search(one), db.claim_search(two)]
+    assert sum(g is not None for g in got) == 1
+
+
+def test_update_search(con):
+    sid = db.add_search(con, "a", ["000000"], 0, 0.5)
+    db.update_search(con, sid, status="done", result="found")
+    s = db.get_search(con, sid)
+    assert (s["status"], s["result"]) == ("done", "found")
+
+
+def test_opened_closes(tmp_path):
+    with db.opened(tmp_path / "app.sqlite") as c:
+        c.execute("SELECT 1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        c.execute("SELECT 1")
+
+
+def src(path, key, conflict=None):
+    return {"path": path, "key": key, "camera": "CH02", "start_at": None, "size_bytes": 1, "conflict": conflict}
+
+
+def test_old_videos_table_gets_ready_column(tmp_path):
+    path = tmp_path / "app.sqlite"
+    old = sqlite3.connect(path)
+    old.execute("""CREATE TABLE videos (key TEXT PRIMARY KEY, camera TEXT NOT NULL, source TEXT NOT NULL,
+                   start_at TEXT, duration_s REAL, tracks_file TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+    old.execute("INSERT INTO videos VALUES ('000000', 'CH02', '/v', NULL, NULL, 't', 'now')")
+    old.commit()
+    old.close()
+    c = db.connect(path)
+    assert db.list_videos(c, ready_only=True)[0]["key"] == "000000"  # 예전 표의 영상은 전처리가 끝난 것
+
+
+def test_register_queues_all_stages_and_hides_from_search(con):
+    db.set_sources(con, [src("/v/a/CH02.avi", "a"), src("/v/000000/CH02.avi", "000000")])
+    # /v/000000은 이미 넣은 /hdd/000000과 다른 파일인데 이름만 같아 고를 수 없다
+    assert [(s["key"], bool(s["conflict"])) for s in db.new_sources(con)] == [("000000", True), ("a", False)]
+    assert db.register_videos(con, ["/v/a/CH02.avi"]) == ["a"]
+    assert [s["key"] for s in db.new_sources(con)] == ["000000"]
+    v = db.get_video(con, "a")
+    assert (v["ready"], v["tracks_file"]) == (0, "cache/candidates/a/tracks.json")
+    assert list(db.prep_jobs_by_video(con)["a"]) == list(db.PREP_STAGES)
+    assert "a" not in [x["key"] for x in db.list_videos(con, ready_only=True)]
+    with pytest.raises(ValueError, match="전처리가 끝난 영상이 아니다"):
+        db.add_search(con, "x", ["a"], 0, 0.5)
+
+
+def test_new_sources_hides_registered_file(con):
+    db.set_sources(con, [src("/hdd/000000/CH02.avi", "000000")])
+    assert db.new_sources(con) == []  # video("000000")의 source와 같은 파일
+
+
+def test_register_rejects_conflict_and_keeps_nothing(con):
+    db.set_sources(con, [src("/v/ok.avi", "ok"), src("/v/bad.avi", "bad", conflict="같은 이름")])
+    with pytest.raises(ValueError, match="같은 이름"):
+        db.register_videos(con, ["/v/ok.avi", "/v/bad.avi"])
+    assert db.get_video(con, "ok") is None and db.prep_jobs_by_video(con) == {}
+
+
+def test_claim_prep_waits_for_previous_stage(con):
+    db.set_sources(con, [src("/v/a.avi", "a"), src("/v/b.avi", "b")])
+    db.register_videos(con, ["/v/a.avi", "/v/b.avi"])
+    first = db.claim_prep_job(con)
+    assert (first["video_key"], first["stage"]) == ("a", "motion")
+    second = db.claim_prep_job(con)  # a의 sweep은 motion이 안 끝나 못 가져간다
+    assert (second["video_key"], second["stage"]) == ("b", "motion")
+    assert db.claim_prep_job(con) is None
+    db.update_prep_job(con, first["id"], status="done")
+    assert db.claim_prep_job(con)["stage"] == "sweep"
+    assert db.requeue_running_prep(con) == 2
+
+
+def test_ensure_prep_jobs_for_unready_video_without_jobs(con):
+    db.upsert_videos(con, [video("z") | {"ready": 0}])
+    assert db.ensure_prep_jobs(con) == ["z"]
+    assert db.ensure_prep_jobs(con) == []

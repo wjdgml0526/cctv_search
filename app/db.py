@@ -1,0 +1,323 @@
+"""웹과 작업자가 함께 쓰는 SQLite DB.
+
+1단계는 파일 하나(data/app.sqlite)로 쓴다. 2단계에서 Postgres로 옮길 때 이 파일만 고치도록,
+SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기에만 둔다.
+웹은 cctv/를 불러오지 않으므로 이 파일도 cctv/를 불러오지 않는다.
+
+표
+- videos: 등록한 영상. ready=1이면 전처리(구역까지)가 끝나 검색에 쓸 수 있다.
+  작업자가 cache/를 훑어 채우고, 영상 관리에서 고른 영상은 웹이 ready=0으로 넣는다(웹은 cache/를 읽지 않는다).
+- sources: 작업자가 서버 폴더에서 찾은 영상 파일. 영상 관리의 "서버 폴더에서 고르기" 목록이다.
+- prep_jobs: 영상 하나의 전처리 단계 하나 = 한 줄. 앞 단계가 끝난 것만 작업자가 가져간다.
+- searches: 검색 하나 = 한 줄. 웹이 queued로 넣고, 작업자가 running으로 바꿔 가져간다.
+"""
+
+import json
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+DB_PATH = Path(os.environ.get("CCTV_DB", "data/app.sqlite"))
+
+# 전처리 단계(scripts.prep_run의 단계 이름). 구역까지 끝나야 전처리가 끝난 것이다
+PREP_STAGES = ("motion", "sweep", "candidates", "track", "zones")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS videos (
+    key         TEXT PRIMARY KEY,   -- 영상 이름(cctv.video.video_key). 녹화기 영상은 폴더 이름
+    camera      TEXT NOT NULL,      -- 카메라 이름(cctv.video.camera_key)
+    source      TEXT NOT NULL,      -- 원본 영상 경로
+    start_at    TEXT,               -- 녹화 시작 시각(ISO). 알 수 없으면 NULL
+    duration_s  REAL,
+    tracks_file TEXT NOT NULL,      -- 검색에 넘길 트랙 파일(전처리 전에도 정해진 경로)
+    ready       INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sources (
+    path        TEXT PRIMARY KEY,   -- 서버의 영상 파일 경로
+    key         TEXT NOT NULL,      -- 등록하면 쓸 영상 이름
+    camera      TEXT NOT NULL,
+    start_at    TEXT,
+    size_bytes  INTEGER,
+    conflict    TEXT,               -- 고를 수 없는 이유(이름이 다른 영상과 겹침 등)
+    found_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prep_jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_key   TEXT NOT NULL,
+    seq         INTEGER NOT NULL,   -- PREP_STAGES 안의 순서
+    stage       TEXT NOT NULL,
+    status      TEXT NOT NULL,      -- queued / running / done / error
+    log_path    TEXT,
+    error       TEXT,
+    created_at  TEXT NOT NULL,
+    started_at  TEXT,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS searches (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    prompt      TEXT NOT NULL,
+    videos      TEXT NOT NULL,      -- 고른 영상 key 목록(JSON)
+    tracks      TEXT NOT NULL,      -- 넣을 때의 트랙 파일 목록(JSON)
+    max_photos  INTEGER NOT NULL,   -- 판단할 최대 장수(--limit), 0이면 제한 없음
+    threshold   REAL NOT NULL,      -- 사람에게 묻는 점수 기준
+    status      TEXT NOT NULL,      -- queued / running / done / error
+    result      TEXT,               -- 검색이 끝난 방식(found / not_found / stopped / limit)
+    model       TEXT,               -- 작업자가 시작할 때 채운다
+    state_path  TEXT,               -- 이어 하기 상태 파일(.state.json)
+    log_path    TEXT,
+    error       TEXT,
+    created_at  TEXT NOT NULL,
+    started_at  TEXT,
+    finished_at TEXT
+);
+"""
+
+
+def now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    """표가 없으면 만든다. WAL과 busy_timeout으로 웹과 작업자가 동시에 써도 잠깐 기다렸다 쓴다."""
+    path = path or DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path, timeout=10, autocommit=True)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript(SCHEMA)
+    _migrate(con)
+    return con
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """처음 만든 표에 나중에 더한 칸을 붙인다."""
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(videos)")}
+    if "ready" not in cols:
+        # 이 칸이 생기기 전의 videos는 전처리가 끝난 영상만 담았다
+        con.execute("ALTER TABLE videos ADD COLUMN ready INTEGER NOT NULL DEFAULT 1")
+
+
+@contextmanager
+def opened(path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    """with 블록이 끝나면 닫는다(sqlite3 연결의 with는 닫지 않는다)."""
+    con = connect(path)
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+@contextmanager
+def transaction(con: sqlite3.Connection) -> Iterator[None]:
+    """안의 쓰기를 한꺼번에 반영하거나 하나도 반영하지 않는다(autocommit 연결이라 직접 연다)."""
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    con.execute("COMMIT")
+
+
+def _search(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    d["videos"], d["tracks"] = json.loads(d["videos"]), json.loads(d["tracks"])
+    return d
+
+
+# --- videos ---
+
+
+def upsert_videos(con: sqlite3.Connection, videos: list[dict]) -> None:
+    """ready를 주지 않으면 1(전처리 끝남)로 본다."""
+    con.executemany(
+        """INSERT INTO videos (key, camera, source, start_at, duration_s, tracks_file, ready, updated_at)
+           VALUES (:key, :camera, :source, :start_at, :duration_s, :tracks_file, :ready, :updated_at)
+           ON CONFLICT (key) DO UPDATE SET camera = excluded.camera, source = excluded.source,
+               start_at = excluded.start_at, duration_s = excluded.duration_s,
+               tracks_file = excluded.tracks_file, ready = excluded.ready, updated_at = excluded.updated_at""",
+        [{"ready": 1} | v | {"updated_at": now()} for v in videos],
+    )
+
+
+def list_videos(con: sqlite3.Connection, ready_only: bool = False) -> list[dict]:
+    where = "WHERE ready = 1" if ready_only else ""
+    return [dict(r) for r in con.execute(f"SELECT * FROM videos {where} ORDER BY camera, start_at, key")]
+
+
+def get_video(con: sqlite3.Connection, key: str) -> dict | None:
+    row = con.execute("SELECT * FROM videos WHERE key = ?", (key,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_ready(con: sqlite3.Connection, key: str, ready: bool, duration_s: float | None = None) -> None:
+    con.execute(
+        "UPDATE videos SET ready = ?, duration_s = COALESCE(?, duration_s), updated_at = ? WHERE key = ?",
+        (int(ready), duration_s, now(), key),
+    )
+
+
+# --- sources ---
+
+
+def set_sources(con: sqlite3.Connection, sources: list[dict]) -> None:
+    """작업자가 서버 폴더를 훑은 결과로 통째로 바꾼다."""
+    with transaction(con):
+        con.execute("DELETE FROM sources")
+        con.executemany(
+            """INSERT INTO sources (path, key, camera, start_at, size_bytes, conflict, found_at)
+               VALUES (:path, :key, :camera, :start_at, :size_bytes, :conflict, :found_at)""",
+            [{"conflict": None} | s | {"found_at": now()} for s in sources],
+        )
+
+
+def new_sources(con: sqlite3.Connection) -> list[dict]:
+    """아직 등록하지 않은 영상 파일. 같은 파일이 이미 videos에 있으면 빼고,
+    이름만 같은 다른 영상이 있으면 고를 수 없는 이유를 단다."""
+    used = {r["key"] for r in con.execute("SELECT key FROM videos")}
+    out = []
+    for r in con.execute("SELECT * FROM sources WHERE path NOT IN (SELECT source FROM videos) ORDER BY path"):
+        s = dict(r)
+        if s["key"] in used and not s["conflict"]:
+            s["conflict"] = f"같은 이름({s['key']})의 영상이 이미 있다"
+        out.append(s)
+    return out
+
+
+def register_videos(con: sqlite3.Connection, paths: list[str]) -> list[str]:
+    """고른 파일을 videos(ready=0)에 넣고 전처리 단계를 모두 줄 세운다. 넣은 영상 key들."""
+    added = []
+    with transaction(con):
+        for path in dict.fromkeys(paths):
+            s = con.execute("SELECT * FROM sources WHERE path = ?", (path,)).fetchone()
+            if s is None:
+                raise ValueError(f"서버 폴더 목록에 없는 파일이다: {path}")
+            if s["conflict"]:
+                raise ValueError(f"{path}: {s['conflict']}")
+            if con.execute("SELECT 1 FROM videos WHERE key = ?", (s["key"],)).fetchone():
+                raise ValueError(f"{path}: 같은 이름({s['key']})의 영상이 이미 있다")
+            con.execute(
+                """INSERT INTO videos (key, camera, source, start_at, duration_s, tracks_file, ready, updated_at)
+                   VALUES (?, ?, ?, ?, NULL, ?, 0, ?)""",
+                (s["key"], s["camera"], path, s["start_at"], f"cache/candidates/{s['key']}/tracks.json", now()),
+            )
+            con.executemany(
+                "INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES (?, ?, ?, 'queued', ?)",
+                [(s["key"], i, stage, now()) for i, stage in enumerate(PREP_STAGES)],
+            )
+            added.append(s["key"])
+    return added
+
+
+# --- prep_jobs ---
+
+
+def claim_prep_job(con: sqlite3.Connection) -> dict | None:
+    """앞 단계가 모두 끝난 queued 단계 중 가장 먼저 들어온 것을 running으로 바꿔 가져온다."""
+    row = con.execute(
+        """UPDATE prep_jobs SET status = 'running', started_at = ?, error = NULL
+           WHERE id = (
+               SELECT j.id FROM prep_jobs j
+               WHERE j.status = 'queued' AND NOT EXISTS (
+                   SELECT 1 FROM prep_jobs p
+                   WHERE p.video_key = j.video_key AND p.seq < j.seq AND p.status != 'done')
+               ORDER BY j.id LIMIT 1)
+           RETURNING *""",
+        (now(),),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_prep_job(con: sqlite3.Connection, job_id: int, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    con.execute(f"UPDATE prep_jobs SET {cols} WHERE id = ?", (*fields.values(), job_id))
+
+
+def requeue_running_prep(con: sqlite3.Connection) -> int:
+    """작업자가 다시 떴을 때, 하다 만 단계를 처음부터 다시 하게 한다."""
+    return con.execute("UPDATE prep_jobs SET status = 'queued', started_at = NULL WHERE status = 'running'").rowcount
+
+
+def prep_jobs_by_video(con: sqlite3.Connection) -> dict[str, dict[str, dict]]:
+    out: dict[str, dict[str, dict]] = {}
+    for r in con.execute("SELECT * FROM prep_jobs ORDER BY id"):
+        out.setdefault(r["video_key"], {})[r["stage"]] = dict(r)  # 같은 단계가 또 있으면 나중 것
+    return out
+
+
+def ensure_prep_jobs(con: sqlite3.Connection) -> list[str]:
+    """전처리가 안 끝났는데 줄 선 단계가 하나도 없는 영상에 단계를 모두 세운다. 세운 영상 key들.
+
+    예: 트랙은 있는데 그 카메라의 구역 파일이 없는 영상. 이미 만든 단계는 prep_run이 건너뛴다.
+    """
+    keys = [r["key"] for r in con.execute(
+        "SELECT key FROM videos WHERE ready = 0 AND key NOT IN (SELECT video_key FROM prep_jobs)"
+    )]
+    con.executemany(
+        "INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES (?, ?, ?, 'queued', ?)",
+        [(k, i, stage, now()) for k in keys for i, stage in enumerate(PREP_STAGES)],
+    )
+    return keys
+
+
+def retry_video(con: sqlite3.Connection, key: str) -> int:
+    """오류가 난 단계를 다시 줄 세운다. 다시 세운 단계 수."""
+    return con.execute(
+        "UPDATE prep_jobs SET status = 'queued', error = NULL, finished_at = NULL WHERE video_key = ? AND status = 'error'",
+        (key,),
+    ).rowcount
+
+
+# --- searches ---
+
+
+def add_search(con: sqlite3.Connection, prompt: str, video_keys: list[str], max_photos: int, threshold: float) -> int:
+    """고른 영상의 트랙 파일을 넣을 때 정해 둔다. 없는 영상이 있으면 ValueError."""
+    keys = list(dict.fromkeys(video_keys))
+    rows = {
+        r["key"]: r["tracks_file"]
+        for r in con.execute(
+            f"SELECT key, tracks_file FROM videos WHERE ready = 1 AND key IN ({','.join('?' * len(keys))})", keys
+        )
+    }
+    if missing := [k for k in keys if k not in rows]:
+        raise ValueError(f"전처리가 끝난 영상이 아니다: {', '.join(missing)}")
+    cur = con.execute(
+        """INSERT INTO searches (prompt, videos, tracks, max_photos, threshold, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'queued', ?)""",
+        (prompt, json.dumps(keys, ensure_ascii=False), json.dumps([rows[k] for k in keys]), max_photos, threshold, now()),
+    )
+    return cur.lastrowid
+
+
+def get_search(con: sqlite3.Connection, search_id: int) -> dict | None:
+    return _search(con.execute("SELECT * FROM searches WHERE id = ?", (search_id,)).fetchone())
+
+
+def claim_search(con: sqlite3.Connection) -> dict | None:
+    """가장 먼저 들어온 queued 검색을 running으로 바꿔 가져온다.
+
+    상태를 바꾸는 UPDATE 하나로 고르고 가져가므로, 작업자가 여럿이어도 한 검색은 한 작업자만 받는다.
+    """
+    row = con.execute(
+        """UPDATE searches SET status = 'running', started_at = ?
+           WHERE id = (SELECT id FROM searches WHERE status = 'queued' ORDER BY id LIMIT 1)
+           RETURNING *""",
+        (now(),),
+    ).fetchone()
+    return _search(row)
+
+
+def running_searches(con: sqlite3.Connection) -> list[dict]:
+    return [_search(r) for r in con.execute("SELECT * FROM searches WHERE status = 'running' ORDER BY id")]
+
+
+def update_search(con: sqlite3.Connection, search_id: int, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    con.execute(f"UPDATE searches SET {cols} WHERE id = ?", (*fields.values(), search_id))

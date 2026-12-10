@@ -1,0 +1,140 @@
+import pytest
+from fastapi.testclient import TestClient
+from test_app_db import video
+
+from app import db
+from app.web.main import app
+from app.web.routes.searches import group_videos
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "app.sqlite")
+    with db.opened() as con:
+        db.upsert_videos(con, [
+            video("000000"), video("010000", start="2026-11-03T01:00:00"),
+            video("G336clip", camera="G336", start="2018-03-07T11:10:06"),
+        ])
+    return TestClient(app)
+
+
+def test_group_videos_by_camera_and_day():
+    g = group_videos([video("y", camera="G1", start="2018-03-07T11:10:06") | {"duration_s": 300.2},
+        video("010000", start="2026-11-03T01:00:00"), video("000000"), video("x", camera="G1", start=None),
+    ])
+    assert [c["camera"] for c in g] == ["CH02", "G1"]
+    assert g[0]["days"][0]["day"] == "2026-11-03"
+    assert [v["label"] for v in g[0]["days"][0]["videos"]] == ["01:00–02:00", "00:00–01:00"]
+    assert g[1]["days"] == [
+        {"day": "2018-03-07", "videos": [{"key": "y", "label": "11:10–11:15"}]},
+        {"day": "날짜 모름", "videos": [{"key": "x", "label": "x"}]},
+    ]
+
+
+def test_home_goes_to_new_search(client):
+    r = client.get("/", follow_redirects=False)
+    assert r.headers["location"] == "/searches/new"
+
+
+def test_new_search_lists_videos(client):
+    r = client.get("/searches/new")
+    assert r.status_code == 200
+    for text in ("CH02", "G336", "2026-11-03", "00:00–01:00", 'value="000000"'):
+        assert text in r.text
+
+
+def test_create_search_queues_and_redirects(client):
+    r = client.post("/searches", data={"prompt": " 물건을 내려놓는 사람 ", "videos": ["000000", "010000"],
+                                       "max_photos": "300", "threshold": "0.6"}, follow_redirects=False)
+    assert r.status_code == 303
+    sid = int(r.headers["location"].rsplit("/", 1)[1])
+    with db.opened() as con:
+        s = db.get_search(con, sid)
+    assert (s["prompt"], s["videos"], s["max_photos"], s["threshold"], s["status"]) == (
+        "물건을 내려놓는 사람", ["000000", "010000"], 300, 0.6, "queued")
+
+    page = client.get(f"/searches/{sid}")
+    assert "대기 중" in page.text and 'hx-trigger="every 3s"' in page.text
+
+
+@pytest.mark.parametrize("data, message", [
+    ({"prompt": "", "videos": ["000000"]}, "찾을 장면"),
+    ({"prompt": "x"}, "영상을 하나 이상"),
+    ({"prompt": "x", "videos": ["000000"], "threshold": "1.5"}, "0~1"),
+    ({"prompt": "x", "videos": ["000000"], "max_photos": "abc"}, "숫자"),
+    ({"prompt": "x", "videos": ["999999"]}, "전처리가 끝난 영상이 아니다"),
+])
+def test_create_search_rejects_bad_input(client, data, message):
+    r = client.post("/searches", data=data)
+    assert r.status_code == 400
+    assert message in r.text
+    with db.opened() as con:
+        assert con.execute("SELECT count(*) FROM searches").fetchone()[0] == 0
+
+
+def test_bad_input_keeps_what_was_typed(client):
+    r = client.post("/searches", data={"prompt": "고양이", "videos": ["010000"], "threshold": "2"})
+    assert 'value="고양이"' in r.text
+    assert 'value="010000" checked' in r.text
+
+
+def test_status_stops_polling_when_finished(client):
+    with db.opened() as con:
+        sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+        db.update_search(con, sid, status="done", result="found")
+    r = client.get(f"/searches/{sid}/status")
+    assert "끝남" in r.text and "찾음" in r.text
+    assert "hx-trigger" not in r.text
+
+
+def test_unknown_search_is_404(client):
+    assert client.get("/searches/999").status_code == 404
+
+
+def test_error_hides_raw_result_and_folds_log(client):
+    with db.opened() as con:
+        sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+        db.update_search(con, sid, status="error", result="running", error="종료 코드 1\nTraceback")
+    r = client.get(f"/searches/{sid}/status")
+    assert "멈춤(오류)" in r.text and "running" not in r.text
+    assert r.text.index("<details>") < r.text.index("Traceback")
+
+
+def test_new_search_hides_unready_videos(client):
+    with db.opened() as con:
+        db.upsert_videos(con, [video("prep", camera="CH09") | {"ready": 0}])
+    r = client.get("/searches/new")
+    assert "CH09" not in r.text and 'href="/videos"' in r.text
+
+
+def test_videos_page_registers_and_polls(client):
+    with db.opened() as con:
+        db.set_sources(con, [{"path": "/v/new/clip.mp4", "key": "clip", "camera": "clip", "start_at": None,
+                              "size_bytes": 2_000_000_000}])
+    page = client.get("/videos")
+    assert "clip.mp4" in page.text and "시작 시각 모름" in page.text and "2.0GB" in page.text
+    assert 'hx-trigger' not in page.text  # 도는 전처리가 없으면 다시 읽지 않는다
+
+    r = client.post("/videos/register", data={"paths": ["/v/new/clip.mp4"]}, follow_redirects=False)
+    assert r.status_code == 303
+    page = client.get("/videos")
+    assert "모두 넣었습니다" in page.text
+    assert page.text.count("기다림") == 5 and 'hx-trigger="every 3s"' in page.text
+
+
+def test_videos_page_rejects_empty_pick(client):
+    r = client.post("/videos/register", data={})
+    assert r.status_code == 400 and "하나 이상" in r.text
+
+
+def test_retry_requeues_error(client):
+    with db.opened() as con:
+        db.set_sources(con, [{"path": "/v/c.mp4", "key": "c", "camera": "c", "start_at": None, "size_bytes": 1}])
+        db.register_videos(con, ["/v/c.mp4"])
+        job = db.claim_prep_job(con)
+        db.update_prep_job(con, job["id"], status="error", error="종료 코드 1\n망가짐")
+    page = client.get("/videos")
+    assert "다시 시도" in page.text and "망가짐" in page.text
+    client.post("/videos/c/retry")
+    with db.opened() as con:
+        assert db.prep_jobs_by_video(con)["c"]["motion"]["status"] == "queued"

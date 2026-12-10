@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "fastapi>=0.166.0",
     "jinja2>=3.1.6",
     "langchain-openai>=1.8.5",
     "langgraph>=1.2.25",
@@ -14,11 +15,14 @@ dependencies = [
     "numpy>=2.5.5",
     "openai>=3.55.0",
     "opencv-python>=5.1.0.95",
+    "python-multipart>=0.0.34",
     "ultralytics>=8.4.215",
+    "uvicorn>=0.56.0",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.1",
     "pytest>=9.2.0",
     "ruff>=0.17.5",
 ]

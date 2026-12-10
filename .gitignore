@@ -27,3 +27,6 @@ weights/
 
 # 비밀값
 .env
+
+# 웹·작업자 DB(app/db.py)
+data/

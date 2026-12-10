@@ -21,7 +21,7 @@ import numpy as np
 from cctv.action import read_crops, source_of
 from cctv.refine import RefineParams
 from cctv.track import Track, pick_even
-from cctv.video import real_time, start_time
+from cctv.video import clock, start_time_or_none
 
 MAX_W, MAX_H = 960, 800  # 사진 한 장의 최대 크기
 LABEL_H = 14  # 조각 위 시각 글자 띠
@@ -174,12 +174,12 @@ def make(video: str, sheets: list[Sheet]) -> None:
     if not todo:
         return
     source = source_of(video)
-    start = start_time(source)
+    start = start_time_or_none(source)
     wants = [(b, s.scale) for s in todo for b in s.boxes]
     cut = iter(read_crops(source, wants))
     for s in todo:
         crops = [next(cut) for _ in s.boxes]
-        labels = [real_time(start, b[0]).strftime("%H:%M:%S.%f")[:-5] for b in s.boxes]
+        labels = [clock(start, b[0], tenths=True) for b in s.boxes]
         out = Path(s.path)
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = out.with_suffix(".tmp.jpg")  # 쓰다 꺼진 파일을 다 된 것으로 보지 않게

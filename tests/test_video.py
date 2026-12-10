@@ -32,3 +32,27 @@ def test_meva_name_without_r13():
 def test_unknown_name_raises():
     with pytest.raises(ValueError):
         start_time(Path("/x/clip.avi"))
+
+
+def test_clock_uses_real_time_when_start_known():
+    from datetime import datetime
+
+    from cctv.video import clock
+
+    start = datetime(2026, 11, 3, 1, 0, 0)
+    assert clock(start, 754_321) == "01:12:34"
+    assert clock(start, 754_321, tenths=True) == "01:12:34.3"
+
+
+def test_clock_falls_back_to_elapsed_time():
+    from cctv.video import clock
+
+    assert clock(None, 754_321) == "+00:12:34"
+    assert clock(None, 754_321, tenths=True) == "+00:12:34.3"
+    assert clock(None, 3_723_000) == "+01:02:03"
+
+
+def test_start_time_or_none(tmp_path):
+    from cctv.video import start_time_or_none
+
+    assert start_time_or_none(tmp_path / "upload.mp4") is None

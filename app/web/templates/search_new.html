@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}새 검색 · cctv_search{% endblock %}
+{% block content %}
+<h1>새 검색</h1>
+
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+<form method="post" action="/searches" class="new-search">
+  <label class="field">
+    <span class="label">찾을 장면</span>
+    <input type="text" name="prompt" value="{{ form.prompt }}" placeholder="예: 출입구 앞에서 물건을 내려놓는 사람" required autofocus>
+  </label>
+
+  <fieldset class="videos">
+    <legend>영상 <span class="hint">전처리가 끝난 영상만 보입니다. 찾는 영상이 없나요? <a href="/videos">영상 관리에서 넣기</a></span></legend>
+    {% for cam in cameras %}
+    <div class="camera">
+      <h2>{{ cam.camera }}</h2>
+      {% for d in cam.days %}
+      <div class="day">
+        <label class="day-all">
+          <input type="checkbox" data-select-all>
+          <span>{{ d.day }}</span>
+        </label>
+        <div class="slots">
+          {% for v in d.videos %}
+          <label class="slot">
+            <input type="checkbox" name="videos" value="{{ v.key }}" {% if v.key in form.videos %}checked{% endif %}>
+            <span>{{ v.label }}</span>
+          </label>
+          {% endfor %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">전처리가 끝난 영상이 없습니다.</p>
+    {% endfor %}
+  </fieldset>
+
+  <details class="advanced">
+    <summary>고급 설정</summary>
+    <label class="field">
+      <span class="label">최대로 볼 사진 수</span>
+      <input type="number" name="max_photos" value="{{ form.max_photos }}" min="0" step="1">
+      <span class="hint">0이면 제한 없음. 300장을 넘기기 전에는 항상 계속할지 묻습니다.</span>
+    </label>
+    <label class="field">
+      <span class="label">확인을 요청할 점수 기준</span>
+      <input type="number" name="threshold" value="{{ form.threshold }}" min="0" max="1" step="0.05">
+      <span class="hint">이 점수 이상인 사진이 나오면 있는지 없는지 물어봅니다.</span>
+    </label>
+  </details>
+
+  <button type="submit">검색 시작</button>
+</form>
+
+<script>
+  // 날짜 체크박스로 그 날짜의 영상을 한꺼번에 고르고 푼다
+  document.querySelectorAll("[data-select-all]").forEach((all) => {
+    const boxes = all.closest(".day").querySelectorAll("input[name=videos]");
+    const sync = () => {
+      const n = [...boxes].filter((b) => b.checked).length;
+      all.checked = n === boxes.length;
+      all.indeterminate = n > 0 && n < boxes.length;
+    };
+    all.addEventListener("change", () => boxes.forEach((b) => (b.checked = all.checked)));
+    boxes.forEach((b) => b.addEventListener("change", sync));
+    sync();
+  });
+</script>
+{% endblock %}

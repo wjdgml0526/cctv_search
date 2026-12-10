@@ -1,0 +1,105 @@
+"""작업자: DB에 줄 선 검색과 전처리를 가져가 돌린다.
+
+실행(프로젝트 폴더에서): uv run --env-file .env python cctv_search.py serve  (웹과 함께 띄운다)
+
+- 검색 줄: 동시에 MAX_SEARCHES개까지(OpenAI API로 판단해 GPU를 쓰지 않는다).
+- 전처리 줄: 한 번에 하나(GPU를 쓴다). 영상마다 단계(움직임 → 사람·물건 → 합치기 → 사진 → 구역)를 차례로 돈다.
+- 시작할 때와 몇 분마다 cache/와 서버 폴더를 훑어 videos·sources 표를 채운다.
+- 작업자가 꺼졌다 다시 뜨면 running이던 검색은 상태 파일에서 이어 가고, 하다 만 전처리 단계는 다시 한다.
+  그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
+"""
+
+import time
+from pathlib import Path
+
+from app import db
+from app.worker import prep_job, search_job
+from app.worker.videos import is_ready, scan, scan_sources
+
+MAX_SEARCHES = 4
+POLL_S = 2.0
+SCAN_EVERY_S = 300.0
+
+
+def sync(con) -> None:
+    """cache/와 서버 폴더를 훑어 표를 맞추고, 전처리가 안 끝난 영상은 단계를 세운다."""
+    videos, warnings = scan(zones_dir=Path(search_job.ZONES_DIR))
+    db.upsert_videos(con, videos)
+    db.set_sources(con, scan_sources())
+    for w in warnings:
+        print(f"영상: {w}", flush=True)
+    if added := db.ensure_prep_jobs(con):
+        print(f"전처리를 줄 세움: {', '.join(added)}", flush=True)
+    print(f"영상 {len(videos)}개(검색 가능 {sum(v['ready'] for v in videos)}개)", flush=True)
+
+
+def launch(con, search: dict):
+    if not search["state_path"]:
+        fields = search_job.prepare(search)
+        db.update_search(con, search["id"], **fields)
+        search |= fields
+    print(f"[검색 {search['id']}] 시작: {search['prompt']} → {search['log_path']}", flush=True)
+    return search_job.start(search)
+
+
+def check_searches(con, procs: dict) -> None:
+    for sid, (s, p) in list(procs.items()):
+        rc = p.poll()
+        if rc is None:
+            continue
+        fields = search_job.outcome(s, rc) | {"finished_at": db.now()}
+        db.update_search(con, sid, **fields)
+        print(f"[검색 {sid}] {fields['status']} {fields.get('result') or ''}", flush=True)
+        del procs[sid]
+    while len(procs) < MAX_SEARCHES and (s := db.claim_search(con)):
+        try:
+            procs[s["id"]] = (s, launch(con, s))
+        except Exception as e:  # noqa: BLE001 - 시작하지 못한 검색만 오류로 두고 작업자는 계속 돈다
+            db.update_search(con, s["id"], status="error", error=f"시작 실패: {e!r}", finished_at=db.now())
+
+
+def finish_prep(con, job: dict, rc: int, log_path: str) -> None:
+    fields = prep_job.outcome(rc, log_path) | {"finished_at": db.now()}
+    db.update_prep_job(con, job["id"], **fields)
+    print(f"[전처리 {job['video_key']}] {job['stage']} {fields['status']}", flush=True)
+    v = db.get_video(con, job["video_key"])
+    if v and fields["status"] == "done" and is_ready(Path(v["tracks_file"]), v["camera"], Path(search_job.ZONES_DIR)):
+        db.set_ready(con, v["key"], True)
+
+
+def check_prep(con, running: dict) -> None:
+    """running: 지금 도는 전처리 {"job", "proc", "log"} 하나, 없으면 빈 dict."""
+    if running:
+        rc = running["proc"].poll()
+        if rc is None:
+            return
+        finish_prep(con, running["job"], rc, running["log"])
+        running.clear()
+    job = db.claim_prep_job(con)
+    if job is None:
+        return
+    video = db.get_video(con, job["video_key"])
+    try:
+        proc, log = prep_job.start(job, video)
+    except Exception as e:  # noqa: BLE001
+        db.update_prep_job(con, job["id"], status="error", error=f"시작 실패: {e!r}", finished_at=db.now())
+        return
+    db.update_prep_job(con, job["id"], log_path=log)
+    print(f"[전처리 {job['video_key']}] {job['stage']} 시작 → {log}", flush=True)
+    running.update(job=job, proc=proc, log=log)
+
+
+def main() -> None:
+    con = db.connect()
+    db.requeue_running_prep(con)
+    sync(con)
+    scanned = time.monotonic()
+    searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
+    prep: dict = {}
+    while True:
+        check_searches(con, searches)
+        check_prep(con, prep)
+        if time.monotonic() - scanned > SCAN_EVERY_S:
+            sync(con)
+            scanned = time.monotonic()
+        time.sleep(POLL_S)

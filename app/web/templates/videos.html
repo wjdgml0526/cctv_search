@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}영상 · cctv_search{% endblock %}
+{% block content %}
+<h1>영상</h1>
+<p class="lead">전처리가 끝난 영상만 검색에 쓸 수 있습니다. 전처리는 한 번에 하나씩 차례로 돕니다.</p>
+
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+<details class="pick" {% if error %}open{% endif %}>
+  <summary>서버 폴더에서 고르기 <span class="hint">아직 넣지 않은 영상 {{ source_count }}개</span></summary>
+  {% if sources %}
+  <form method="post" action="/videos/register">
+    {% for g in sources %}
+    <div class="src-dir">
+      <h2><code>{{ g.dir }}</code></h2>
+      {% for f in g.files %}
+      <label class="src {% if f.conflict %}src-off{% endif %}">
+        <input type="checkbox" name="paths" value="{{ f.path }}" {% if f.conflict %}disabled{% endif %}>
+        <span class="src-name">{{ f.name }}</span>
+        <span class="hint">
+          {{ f.start or "시작 시각 모름 · 영상 안 시간으로 표시" }} · {{ "%.1f" | format(f.gb) }}GB
+        </span>
+        {% if f.conflict %}<span class="src-why">{{ f.conflict }}</span>{% endif %}
+      </label>
+      {% endfor %}
+    </div>
+    {% endfor %}
+    <button type="submit">고른 영상 전처리 시작</button>
+  </form>
+  {% else %}
+  <p class="empty">서버 폴더의 영상은 모두 넣었습니다.</p>
+  {% endif %}
+</details>
+
+{% include "_videos_table.html" %}
+{% endblock %}

@@ -1,0 +1,31 @@
+{% set marks = {"done": "끝남", "running": "진행 중", "queued": "기다림", "error": "오류", "none": "—"} %}
+<section id="videos" class="vtable"
+  {% if active %}hx-get="/videos/table" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  {% if rows %}
+  <div class="vrow vhead">
+    <span>영상</span>
+    {% for s in rows[0].stages %}<span>{{ s.label }}</span>{% endfor %}
+    <span></span>
+  </div>
+  {% for r in rows %}
+  <div class="vrow {% if r.error %}vrow-error{% endif %}">
+    <span><strong>{{ r.camera }}</strong> · {{ r.label }}</span>
+    {% for s in r.stages %}
+    <span><span class="st st-{{ s.status }}" {% if s.error %}title="{{ s.error }}"{% endif %}>{{ marks[s.status] }}</span></span>
+    {% endfor %}
+    <span>
+      {% if r.error %}
+      <form method="post" action="/videos/{{ r.key }}/retry"><button type="submit" class="small">다시 시도</button></form>
+      {% elif r.ready %}<span class="hint">검색 가능</span>{% endif %}
+    </span>
+  </div>
+  {% if r.error %}
+  {% for s in r.stages if s.error %}
+  <details class="verr"><summary>{{ s.label }} 오류 자세히</summary><pre class="error-log">{{ s.error }}</pre></details>
+  {% endfor %}
+  {% endif %}
+  {% endfor %}
+  {% else %}
+  <p class="empty">아직 넣은 영상이 없습니다. 위의 "서버 폴더에서 고르기"로 넣어 주세요.</p>
+  {% endif %}
+</section>

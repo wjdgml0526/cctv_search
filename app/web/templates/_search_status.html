@@ -1,0 +1,28 @@
+{% set labels = {"queued": "대기 중", "running": "실행 중", "done": "끝남", "error": "멈춤(오류)"} %}
+{% set results = {"found": "찾음", "not_found": "못 찾음", "stopped": "그만둠", "limit": "최대 장수까지 봄"} %}
+<section id="status" class="status status-{{ s.status }}"
+  {% if s.status in ("queued", "running") %}hx-get="/searches/{{ s.id }}/status" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  <p class="state">
+    <strong>{{ labels.get(s.status, s.status) }}</strong>
+    {% if s.status == "done" and s.result %}· {{ results.get(s.result, s.result) }}{% endif %}
+  </p>
+  {% if s.status == "queued" %}
+  <p class="hint">작업자가 가져가기를 기다리고 있습니다. 오래 그대로면 작업자가 떠 있는지 확인해 주세요.</p>
+  {% endif %}
+  {% if s.status == "error" %}
+  <p class="hint">검색이 오류로 멈췄습니다. 원인은 아래 자세히에서 볼 수 있습니다.</p>
+  {% endif %}
+  {% if s.state_path or s.error %}
+  <details>
+    <summary>자세히</summary>
+    {% if s.state_path %}
+    <dl class="files">
+      <dt>모델</dt><dd>{{ s.model }}</dd>
+      <dt>상태 파일</dt><dd><code>{{ s.state_path }}</code></dd>
+      <dt>로그</dt><dd><code>{{ s.log_path }}</code></dd>
+    </dl>
+    {% endif %}
+    {% if s.error %}<pre class="error-log">{{ s.error }}</pre>{% endif %}
+  </details>
+  {% endif %}
+</section>

@@ -1,0 +1,194 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from test_app_db import video
+
+from app import db
+from app.worker import main as worker
+from app.worker import search_job
+from app.worker.videos import scan
+
+
+def write(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def test_scan_reads_recorder_and_meva_videos(tmp_path):
+    rec = tmp_path / "hdd" / "000000" / "CH02.avi"
+    rec.parent.mkdir(parents=True)
+    rec.with_suffix(".smi").write_text("<SYNC Start=0><P>2026/11/03 00:00:00")
+    meva = tmp_path / "hdd" / "2018-03-07.11-10-06.11-15-05.school.G336.r13.avi"
+    cache = tmp_path / "cache"
+    for key, src in (("000000", rec), ("2018-03-07.11-10-06.11-15-05.school.G336", meva)):
+        write(cache / "candidates" / key / "tracks.json", {"tracks": []})
+        write(cache / "motion" / f"{key}.json", {"source": str(src), "duration_ms": 300000})
+    write(cache / "candidates" / "nomotion" / "tracks.json", {"tracks": []})
+
+    videos, warnings = scan(cache)
+    assert [(v["key"], v["camera"], v["start_at"], v["duration_s"]) for v in videos] == [
+        ("000000", "CH02", "2026-11-03T00:00:00", 300.0),
+        ("2018-03-07.11-10-06.11-15-05.school.G336", "G336", "2018-03-07T11:10:06", 300.0),
+    ]
+    assert videos[0]["tracks_file"] == str(cache / "candidates" / "000000" / "tracks.json")
+    assert len(warnings) == 1 and "nomotion" in warnings[0]
+
+
+def test_scan_keeps_video_without_start_time(tmp_path):
+    cache = tmp_path / "cache"
+    write(cache / "candidates" / "clip" / "tracks.json", {"tracks": []})
+    write(cache / "motion" / "clip.json", {"source": str(tmp_path / "clip.avi")})
+    videos, warnings = scan(cache)
+    assert videos[0]["start_at"] is None and videos[0]["duration_s"] is None
+    assert warnings == []  # 시작 시각을 모르면 영상 안 시간으로 표시하므로 문제가 아니다
+
+
+def search(tmp_path) -> dict:
+    return {"id": 1, "prompt": "물건을 내려놓는 사람", "threshold": 0.6, "max_photos": 300,
+            "tracks": ["cache/candidates/000000/tracks.json"], "state_path": None}
+
+
+def test_prepare_writes_rank_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(search_job, "MODEL", "m1")
+    fields = search_job.prepare(search(tmp_path), tmp_path)
+    state = json.loads(Path(fields["state_path"]).read_text())
+    assert state["rank"] and state["status"] == "running"
+    assert (state["prompt"], state["model"], state["threshold"], state["limit"]) == ("물건을 내려놓는 사람", "m1", 0.6, 300)
+    assert state["tracks_files"] == ["cache/candidates/000000/tracks.json"]
+    assert state["zones_dir"] == search_job.ZONES_DIR
+    assert fields["state_path"].endswith("_물건을_내려놓는_사람.state.json")
+    assert fields["log_path"] == fields["state_path"].removesuffix(".state.json") + ".log"
+
+
+def test_start_resumes_with_stdin_closed(tmp_path, monkeypatch):
+    seen = {}
+
+    class FakePopen:
+        def __init__(self, cmd, **kw):
+            seen["cmd"], seen["kw"] = cmd, kw
+
+    monkeypatch.setattr(search_job.subprocess, "Popen", FakePopen)
+    search_job.start({"state_path": "s.state.json", "log_path": str(tmp_path / "s.log")})
+    assert seen["cmd"] == [sys.executable, "-m", "scripts.search_run", "--resume", "s.state.json"]
+    assert seen["kw"]["stdin"] == search_job.subprocess.DEVNULL
+
+
+@pytest.mark.parametrize("rc, status, expect", [
+    (0, "found", {"status": "done", "result": "found"}),
+    (0, "not_found", {"status": "done", "result": "not_found"}),
+    (1, "running", {"status": "error", "result": "running"}),
+    (0, "running", {"status": "error", "result": "running"}),
+])
+def test_outcome(tmp_path, rc, status, expect):
+    st, log = tmp_path / "s.state.json", tmp_path / "s.log"
+    st.write_text(json.dumps({"status": status}))
+    log.write_text("".join(f"줄 {i}\n" for i in range(30)))
+    out = search_job.outcome({"state_path": str(st), "log_path": str(log)}, rc)
+    assert {k: out[k] for k in expect} == expect
+    if expect["status"] == "error":
+        assert out["error"].startswith(f"종료 코드 {rc}") and "줄 29" in out["error"] and "줄 9\n" not in out["error"]
+
+
+def test_launch_prepares_once(tmp_path, monkeypatch):
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000")])
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    s = db.claim_search(con)
+    calls = []
+    monkeypatch.setattr(search_job, "prepare", lambda s: calls.append(s["id"]) or
+                        {"model": "m", "state_path": "a.state.json", "log_path": "a.log"})
+    monkeypatch.setattr(search_job, "start", lambda s: s["state_path"])
+    assert worker.launch(con, s) == "a.state.json"
+    # 작업자를 다시 띄우면 running이던 검색은 상태 파일이 있어 새로 만들지 않고 이어 간다
+    again = db.running_searches(con)[0]
+    assert again["state_path"] == "a.state.json"
+    worker.launch(con, again)
+    assert calls == [sid]
+
+
+def test_scan_ready_needs_camera_zones(tmp_path):
+    cache, zones = tmp_path / "cache", tmp_path / "zones"
+    for key in ("a", "b"):
+        write(cache / "candidates" / key / "tracks.json", {"tracks": []})
+        write(cache / "motion" / f"{key}.json", {"source": str(tmp_path / f"{key}.avi")})
+    write(zones / "a.json", {})  # 시작 시각·smi가 없는 파일은 카메라 이름이 영상 이름과 같다
+    videos, _ = scan(cache, zones)
+    assert {v["key"]: v["ready"] for v in videos} == {"a": 1, "b": 0}
+
+
+def test_scan_sources_skips_mac_files_and_marks_same_names(tmp_path):
+    from app.worker.videos import scan_sources
+
+    for rel in ("000000/CH02.avi", "000000/._CH02.avi", "old/000000/CH02.avi", "clip.mp4", "notes.txt"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"x" * 10)
+    for d in ("000000", "old/000000"):
+        (tmp_path / d / "CH02.smi").write_text("<P>2026/11/03 00:00:00")
+    out = {Path(s["path"]).relative_to(tmp_path).as_posix(): s for s in scan_sources([tmp_path])}
+    assert set(out) == {"000000/CH02.avi", "old/000000/CH02.avi", "clip.mp4"}
+    assert out["clip.mp4"]["key"] == "clip" and out["clip.mp4"]["start_at"] is None and not out["clip.mp4"]["conflict"]
+    assert out["000000/CH02.avi"]["camera"] == "CH02" and out["000000/CH02.avi"]["start_at"] == "2026-11-03T00:00:00"
+    assert "같은 이름(000000)" in out["000000/CH02.avi"]["conflict"]
+
+
+def test_prep_command_passes_zone_options():
+    from app.worker import prep_job
+
+    video = {"key": "clip", "source": "/v/clip.mp4"}
+    assert prep_job.command({"stage": "sweep"}, video) == [sys.executable, "-m", "scripts.prep_run", "sweep", "/v/clip.mp4"]
+    z = prep_job.command({"stage": "zones"}, video)
+    assert z[3:] == ["zones", "/v/clip.mp4", "--out", search_job.ZONES_DIR, "--model", search_job.MODEL]
+
+
+class Done:
+    def __init__(self, rc):
+        self.rc = rc
+
+    def poll(self):
+        return self.rc
+
+
+def test_check_prep_runs_stages_in_order_and_marks_ready(tmp_path, monkeypatch):
+    from app.worker import prep_job
+
+    con = db.connect(tmp_path / "app.sqlite")
+    tracks, zones = tmp_path / "tracks.json", tmp_path / "zones"
+    db.set_sources(con, [{"path": "/v/clip.mp4", "key": "clip", "camera": "clip", "start_at": None, "size_bytes": 1}])
+    db.register_videos(con, ["/v/clip.mp4"])
+    con.execute("UPDATE videos SET tracks_file = ?", (str(tracks),))
+    monkeypatch.setattr(search_job, "ZONES_DIR", str(zones))
+    ran = []
+    monkeypatch.setattr(prep_job, "start", lambda job, video: (ran.append(job["stage"]) or Done(0), "x.log"))
+
+    running: dict = {}
+    for _ in range(5):
+        worker.check_prep(con, running)  # 끝난 단계를 적고 다음 단계를 띄운다
+    assert ran == ["motion", "sweep", "candidates", "track", "zones"]
+    assert not db.get_video(con, "clip")["ready"]  # 구역 단계가 아직 도는 중
+
+    tracks.write_text("{}")
+    write(zones / "clip.json", {})
+    worker.check_prep(con, running)
+    assert db.get_video(con, "clip")["ready"] == 1
+    assert {j["status"] for j in db.prep_jobs_by_video(con)["clip"].values()} == {"done"}
+
+
+def test_check_prep_stops_video_at_error(tmp_path, monkeypatch):
+    from app.worker import prep_job
+
+    con = db.connect(tmp_path / "app.sqlite")
+    db.set_sources(con, [{"path": "/v/clip.mp4", "key": "clip", "camera": "clip", "start_at": None, "size_bytes": 1}])
+    db.register_videos(con, ["/v/clip.mp4"])
+    log = tmp_path / "x.log"
+    log.write_text("Traceback: 망가진 영상\n")
+    monkeypatch.setattr(prep_job, "start", lambda job, video: (Done(1), str(log)))
+    running: dict = {}
+    for _ in range(3):
+        worker.check_prep(con, running)
+    jobs = db.prep_jobs_by_video(con)["clip"]
+    assert jobs["motion"]["status"] == "error" and "망가진 영상" in jobs["motion"]["error"]
+    assert jobs["sweep"]["status"] == "queued"  # 앞 단계가 끝나지 않아 기다린다
+    assert db.retry_video(con, "clip") == 1
+    assert db.claim_prep_job(con)["stage"] == "motion"

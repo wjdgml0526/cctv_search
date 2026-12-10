@@ -3,6 +3,7 @@
 같은 폴더의 smi 자막 첫 줄에 녹화기 시각이 적혀 있다(예: 2026/11/03 00:00:00).
 smi가 없으면 MEVA 형식 파일 이름(2018-03-07.17-30-06....)에서 읽는다.
 실제 시각 = 시작 시각 + CAP_PROP_POS_MSEC. 녹화기 시각과는 몇 초 차이 날 수 있다.
+시작 시각을 모르는 영상(올린 mp4 등)은 영상 안 경과 시간을 "+00:12:34"처럼 적는다(clock).
 """
 
 import re
@@ -49,3 +50,22 @@ def start_time(video: Path) -> datetime:
 
 def real_time(start: datetime, ms: float) -> datetime:
     return start + timedelta(milliseconds=ms)
+
+
+def start_time_or_none(video: Path) -> datetime | None:
+    """시작 시각. 알 수 없으면 None(그때는 clock이 경과 시간을 적는다)."""
+    try:
+        return start_time(video)
+    except ValueError:
+        return None
+
+
+def clock(start: datetime | None, ms: float, tenths: bool = False) -> str:
+    """사진·결과에 적을 시각. 시작 시각을 알면 실제 시각(00:12:34), 모르면 경과 시간(+00:12:34)."""
+    if start is not None:
+        t = real_time(start, ms)
+        return t.strftime("%H:%M:%S.%f")[:-5] if tenths else t.strftime("%H:%M:%S")
+    d = int(ms // 100) if tenths else int(ms // 1000)
+    sec, frac = (d // 10, d % 10) if tenths else (d, None)
+    text = f"+{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}"
+    return f"{text}.{frac}" if tenths else text

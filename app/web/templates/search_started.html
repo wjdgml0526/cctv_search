@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}검색 {{ s.id }} · cctv_search{% endblock %}
+{% block content %}
+<h1>검색을 넣었습니다</h1>
+
+<dl class="summary">
+  <dt>찾을 장면</dt><dd>{{ s.prompt }}</dd>
+  <dt>영상</dt><dd>{{ s.videos | join(", ") }}</dd>
+  <dt>최대로 볼 사진 수</dt><dd>{{ s.max_photos or "제한 없음" }}</dd>
+  <dt>확인을 요청할 점수 기준</dt><dd>{{ s.threshold }}</dd>
+</dl>
+
+{% include "_search_status.html" %}
+
+<p class="note">
+  진행 화면은 아직 없습니다. 검색 중에 질문이 생기면 서버에서
+  <code>uv run python -m scripts.answer</code>로 답해 주세요.
+</p>
+{% endblock %}

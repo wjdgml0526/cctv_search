@@ -81,21 +81,21 @@ def run_track(video: Path, force: bool) -> str:
     from cctv.candidates import load_candidates
     from cctv.refine import RefineParams, refine_video
     from cctv.track import save_tracks
-    from cctv.video import real_time, start_time
+    from cctv.video import clock, start_time_or_none
 
     key = video_key(video)
     base = Path("cache/candidates") / key
     out = base / "tracks.json"
     if out.exists() and not force:
         return "있음"
-    start = start_time(video)
+    start = start_time_or_none(video)
     params = RefineParams()
     tracks = refine_video(
         video,
         load_candidates(base / "candidates.json"),
         base / "grids",
         params,
-        label_time=lambda ms: real_time(start, ms).strftime("%H:%M:%S"),
+        label_time=lambda ms: clock(start, ms),
     )
     save_tracks(out, tracks, params)
     with_grid = [t for t in tracks if t.grids]
