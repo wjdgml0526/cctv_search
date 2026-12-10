@@ -1,12 +1,15 @@
-"""검색 목록(화면 1), 새 검색(화면 2), 검색 진행(화면 3: 진행, 질문 카드, 판단 결과)."""
+"""검색 목록(화면 1), 새 검색(화면 2), 검색 진행(화면 3: 진행, 질문 카드, 판단 결과), 결과(화면 4)."""
 
+import csv
+import io
+import zipfile
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app import db
@@ -248,3 +251,98 @@ def photo(search_id: int, idx: int):
     if not got or not Path(got["photo"]).is_file():
         raise HTTPException(404, "사진이 없습니다")
     return FileResponse(got["photo"], media_type="image/jpeg")
+
+
+# --- 결과(화면 4) ---
+
+
+def _with_folder(photos: list[dict], videos: dict[str, dict]) -> list[dict]:
+    """영상 폴더(원본이 있던 폴더)를 붙인다. 지운 영상은 영상 이름만."""
+    out = []
+    for ph in photos:
+        v = videos.get(ph["video"] or "")
+        out.append(ph | {"folder": str(Path(v["source"]).parent) if v else (ph["video"] or "")})
+    return out
+
+
+def _result_context(con, s: dict) -> dict:
+    videos = {v["key"]: v for v in db.list_videos(con)}
+    state, kind = search_state(s)
+    return {
+        "s": s, "state": state, "kind": kind,
+        "confirmed": _with_folder(db.confirmed_photos(con, s["id"]), videos),
+        "tracks": _with_folder(db.best_per_track(con, s["id"]), videos),
+        "video_label": videos_label(s["videos"], videos),
+    }
+
+
+@router.get("/searches/{search_id}/result", response_class=HTMLResponse)
+def result_page(request: Request, search_id: int):
+    with db.opened() as con:
+        ctx = _result_context(con, _search_or_404(con, search_id))
+    return templates.TemplateResponse(request, "result.html", ctx)
+
+
+@router.get("/searches/{search_id}/result.csv")
+def result_csv(search_id: int):
+    """점수순 후보(트랙마다 한 줄). 엑셀이 한글을 읽도록 BOM을 붙인다."""
+    with db.opened() as con:
+        ctx = _result_context(con, _search_or_404(con, search_id))
+    sure = {ph["track_id"] for ph in ctx["confirmed"]}
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["순위", "점수", "시각", "영상 폴더", "트랙", "사람이 확인", "대상·조건별 답", "이유", "사진"])
+    for n, ph in enumerate(ctx["tracks"], 1):
+        answers = "; ".join(f"{a['name']} {a['answer']}" for a in ph["answers"])
+        w.writerow([n, "" if ph["p"] is None else f"{ph['p']:.2f}", ph["label"], ph["folder"], ph["track_id"],
+                    "예" if ph["track_id"] in sure else "", answers, ph["reason"], ph["photo"]])
+    name = f"search-{search_id}.csv"
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/searches/{search_id}/confirmed.zip")
+def confirmed_zip(search_id: int):
+    """확인한 장면 사진. 경로는 search_photos 표에 적힌 것만 넣는다."""
+    with db.opened() as con:
+        _search_or_404(con, search_id)
+        photos = db.confirmed_photos(con, search_id)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for n, ph in enumerate(photos, 1):
+            if Path(ph["photo"]).is_file():
+                label = (ph["label"] or "").replace(":", "").replace("–", "-").replace("+", "")
+                z.write(ph["photo"], f"{n:02d}_{label}_{Path(ph['photo']).name}")
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="search-{search_id}-confirmed.zip"'})
+
+
+def _clip_response(request: Request, s_id: int, idx: int, clip, error: str | None = None) -> HTMLResponse:
+    return templates.TemplateResponse(request, "_clip.html", {"sid": s_id, "idx": idx, "clip": clip, "error": error})
+
+
+@router.post("/searches/{search_id}/clips/{idx}", response_class=HTMLResponse)
+def request_clip(request: Request, search_id: int, idx: int):
+    """영상 보기: 자르기를 줄 세우고, 다 자를 때까지 1초마다 다시 읽는 칸을 돌려준다."""
+    with db.opened() as con:
+        _search_or_404(con, search_id)
+        got = db.request_clip(con, search_id, idx)
+    if isinstance(got, str):
+        return _clip_response(request, search_id, idx, None, got)
+    return _clip_response(request, search_id, idx, got)
+
+
+@router.get("/searches/{search_id}/clips/{idx}", response_class=HTMLResponse)
+def clip_state(request: Request, search_id: int, idx: int):
+    with db.opened() as con:
+        clip = db.get_clip(con, search_id, idx)
+    return _clip_response(request, search_id, idx, clip)
+
+
+@router.get("/searches/{search_id}/clips/{idx}/video.mp4")
+def clip_file(search_id: int, idx: int):
+    with db.opened() as con:
+        clip = db.get_clip(con, search_id, idx)
+    if not clip or clip["status"] != "done" or not Path(clip["path"]).is_file():
+        raise HTTPException(404, "영상이 없습니다")
+    return FileResponse(clip["path"], media_type="video/mp4")

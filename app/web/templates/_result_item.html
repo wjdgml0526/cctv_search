@@ -1,0 +1,16 @@
+<article class="ritem">
+  <a href="/searches/{{ s.id }}/photos/{{ ph.idx }}" target="_blank"><img src="/searches/{{ s.id }}/photos/{{ ph.idx }}" loading="lazy" alt=""></a>
+  <div class="rinfo">
+    <div class="rline">
+      <span class="score">{% if ph.p is none %}판단 실패{% else %}{{ "%.2f" | format(ph.p) }}{% endif %}</span>
+      <span>{{ ph.label or "시각 모름" }}</span>
+      <span class="hint">{{ ph.folder }}</span>
+    </div>
+    {% if ph.answers %}
+    <div class="rans">{% for a in ph.answers %}<span class="ans ans-{{ a.answer }}">{{ a.name }} {{ a.answer }}</span>{% endfor %}</div>
+    {% endif %}
+    {% if ph.reason %}<p class="reason">{{ ph.reason }}</p>{% endif %}
+    {% set clip = None %}{% set idx = ph.idx %}{% set sid = s.id %}{% set error = None %}
+    {% include "_clip.html" %}
+  </div>
+</article>

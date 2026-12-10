@@ -8,7 +8,7 @@
   </div>
   {% for r in rows %}
   <div class="srow srow-{{ r.kind }}">
-    <span><a href="/searches/{{ r.id }}">{{ r.prompt }}</a></span>
+    <span><a href="/searches/{{ r.id }}{% if r.status == "done" %}/result{% endif %}">{{ r.prompt }}</a></span>
     <span class="hint">{% for line in r.video_label %}<span class="vline">{{ line }}</span>{% endfor %}</span>
     <span><span class="sst sst-{{ r.kind }}">{{ r.state }}</span></span>
     <span>{{ r.judged }} / {{ r.max_photos or "제한 없음" }}</span>

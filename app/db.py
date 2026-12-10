@@ -19,6 +19,7 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
 - questions: 검색이 사람에게 묻는 질문 하나 = 한 줄. 작업자가 질문 파일을 옮겨 오고, 웹이 답을 적으면
   작업자가 답 파일을 써서 검색이 이어 간다. 명령(scripts.answer)으로 답한 것도 작업자가 옮겨 온다.
 - search_photos: 검색이 판단한 사진 하나 = 한 줄. 작업자가 상태 파일에서 옮겨 온다. 진행 화면의 결과 목록이다.
+- clips: 결과 화면에서 "영상 보기"를 누른 장면 하나 = 한 줄. 웹이 넣고 작업자가 원본에서 20초를 잘라 둔다.
 """
 
 import json
@@ -152,7 +153,24 @@ CREATE TABLE IF NOT EXISTS search_photos (
     answers     TEXT,               -- 대상·조건별 답(JSON)
     label       TEXT,               -- 시각(실제 시각, 모르면 경과 시간)
     dense       INTEGER NOT NULL DEFAULT 0,  -- 애매한 장면을 촘촘히 다시 본 사진
+    video       TEXT,               -- 영상 이름(videos.key)
+    start_ms    REAL,               -- 트랙 시작·끝(영상 안 시각). 영상 자를 위치를 여기서 구한다
+    end_ms      REAL,
     PRIMARY KEY (search_id, idx)
+);
+CREATE TABLE IF NOT EXISTS clips (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    search_id   INTEGER NOT NULL,
+    idx         INTEGER NOT NULL,   -- search_photos.idx
+    source      TEXT NOT NULL,      -- 원본 영상
+    start_s     REAL NOT NULL,      -- 원본에서 자르기 시작할 곳(초)
+    length_s    REAL NOT NULL,
+    path        TEXT,               -- 자른 mp4
+    status      TEXT NOT NULL,      -- queued / running / done / error
+    error       TEXT,
+    created_at  TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE (search_id, idx)
 );
 """
 
@@ -165,6 +183,9 @@ ADDED_COLUMNS = [
     ("searches", "completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("searches", "asking", "TEXT"),
     ("searches", "tier", "INTEGER"),
+    ("search_photos", "video", "TEXT"),
+    ("search_photos", "start_ms", "REAL"),
+    ("search_photos", "end_ms", "REAL"),
 ]
 
 
@@ -677,11 +698,12 @@ def mark_written(con: sqlite3.Connection, question_id: int) -> None:
 
 def upsert_photos(con: sqlite3.Connection, search_id: int, rows: list[dict]) -> None:
     con.executemany(
-        """INSERT INTO search_photos (search_id, idx, seq, track_id, photo, p, reason, answers, label, dense)
-           VALUES (:search_id, :idx, :seq, :track_id, :photo, :p, :reason, :answers, :label, :dense)
+        """INSERT INTO search_photos (search_id, idx, seq, track_id, photo, p, reason, answers, label, dense, video, start_ms, end_ms)
+           VALUES (:search_id, :idx, :seq, :track_id, :photo, :p, :reason, :answers, :label, :dense, :video, :start_ms, :end_ms)
            ON CONFLICT (search_id, idx) DO UPDATE SET p = excluded.p, reason = excluded.reason,
                answers = excluded.answers""",
-        [r | {"search_id": search_id, "answers": json.dumps(r.get("answers") or [], ensure_ascii=False)} for r in rows],
+        [{"video": None, "start_ms": None, "end_ms": None} | r
+         | {"search_id": search_id, "answers": json.dumps(r.get("answers") or [], ensure_ascii=False)} for r in rows],
     )
 
 
@@ -708,6 +730,71 @@ def photos_by_idx(con: sqlite3.Connection, search_id: int, idx: list[int]) -> di
     return {r["idx"]: _photo(r) for r in rows}
 
 
+def confirmed_photos(con: sqlite3.Connection, search_id: int) -> list[dict]:
+    """사람이 확인한 장면의 사진: "찾았다"(후보) 또는 "이 중에 있다"(애매한 장면)로 답한 질문의 사진들. 점수순."""
+    idx: list[int] = []
+    for r in con.execute(
+        "SELECT data FROM questions WHERE search_id = ? AND kind IN ('hits', 'maybe') AND answer = '[0]'", (search_id,)
+    ):
+        data = json.loads(r["data"] or "{}")
+        idx += data.get("photos", []) + [i for g in data.get("scenes", []) for i in g]
+    got = photos_by_idx(con, search_id, list(dict.fromkeys(idx)))
+    return sorted(got.values(), key=lambda x: (x["p"] is None, -(x["p"] or 0), x["seq"]))
+
+
+def best_per_track(con: sqlite3.Connection, search_id: int) -> list[dict]:
+    """트랙마다 점수가 가장 높은 사진 하나(같으면 먼저 들어온 것). 점수순, 판단 실패만 있는 트랙은 끝."""
+    best: dict[str, dict] = {}
+    for ph in list_photos(con, search_id, "score"):
+        best.setdefault(ph["track_id"], ph)  # 점수순으로 오므로 처음 것이 가장 높다
+    return list(best.values())
+
+
+# --- clips ---
+
+
+def request_clip(con: sqlite3.Connection, search_id: int, idx: int, length_s: float = 20.0) -> dict | str:
+    """장면 앞뒤 length_s/2초씩 자르기를 줄 세운다. 이미 있으면 그대로(오류였으면 다시 줄 세운다). 못 하면 이유."""
+    ph = photos_by_idx(con, search_id, [idx]).get(idx)
+    if ph is None:
+        return "없는 사진입니다."
+    v = get_video(con, ph["video"]) if ph["video"] else None
+    if v is None or ph["start_ms"] is None:
+        return "원본 영상을 찾을 수 없습니다."
+    mid = (ph["start_ms"] + ph["end_ms"]) / 2000
+    start = max(0.0, mid - length_s / 2)
+    with transaction(con):
+        con.execute(
+            """INSERT INTO clips (search_id, idx, source, start_s, length_s, status, created_at)
+               VALUES (?, ?, ?, ?, ?, 'queued', ?)
+               ON CONFLICT (search_id, idx) DO UPDATE SET status = 'queued', error = NULL WHERE clips.status = 'error'""",
+            (search_id, idx, v["source"], start, length_s, now()),
+        )
+    return get_clip(con, search_id, idx)
+
+
+def get_clip(con: sqlite3.Connection, search_id: int, idx: int) -> dict | None:
+    row = con.execute("SELECT * FROM clips WHERE search_id = ? AND idx = ?", (search_id, idx)).fetchone()
+    return dict(row) if row else None
+
+
+def claim_clip(con: sqlite3.Connection) -> dict | None:
+    row = con.execute(
+        """UPDATE clips SET status = 'running'
+           WHERE id = (SELECT id FROM clips WHERE status = 'queued' ORDER BY id LIMIT 1) RETURNING *"""
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_clip(con: sqlite3.Connection, clip_id: int, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    con.execute(f"UPDATE clips SET {cols} WHERE id = ?", (*fields.values(), clip_id))
+
+
+def requeue_running_clips(con: sqlite3.Connection) -> int:
+    return con.execute("UPDATE clips SET status = 'queued' WHERE status = 'running'").rowcount
+
+
 def has_pending(con: sqlite3.Connection) -> bool:
     """도는 중이거나 앞으로 돌 검색·전처리·구역 다시 만들기·영상 지우기가 있으면 True(작업자가 재부팅을 막는 기준).
     앞 단계가 오류로 멈춘 영상의 queued 단계는 저절로 돌지 않으므로 세지 않는다."""
@@ -715,6 +802,7 @@ def has_pending(con: sqlite3.Connection) -> bool:
         con.execute("SELECT 1 FROM searches WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute("SELECT 1 FROM zone_jobs WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute("SELECT 1 FROM videos WHERE deleting = 1 LIMIT 1").fetchone()
+        or con.execute("SELECT 1 FROM clips WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute(
             """SELECT 1 FROM prep_jobs j WHERE j.status = 'running' OR (j.status = 'queued' AND NOT EXISTS (
                    SELECT 1 FROM prep_jobs p WHERE p.video_key = j.video_key AND p.seq < j.seq AND p.status = 'error'))

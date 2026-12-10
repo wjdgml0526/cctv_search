@@ -10,6 +10,7 @@
   그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
 - 구역 줄: 영상 관리에서 누른 구역 다시 만들기를 한 번에 하나씩 돌린다(terra 호출, GPU 안 씀).
 - 지우기: 영상 관리에서 지우기를 누른 영상의 파일을 지우고 표에서 뺀다.
+- 영상 자르기: 결과 화면에서 "영상 보기"를 누른 장면을 한 번에 하나씩 자른다(ffmpeg, 몇 초).
 - 검색·전처리·구역 작업이 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
 """
 
@@ -18,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app import db
-from app.worker import prep_job, search_job, zones
+from app.worker import clips, prep_job, search_job, zones
 from app.worker.shutdown_lock import ShutdownLock
 from app.worker.videos import is_ready, remove_files, scan, scan_sources, source_info
 
@@ -215,16 +216,43 @@ def check_zones(con, running: dict) -> None:
     running.update(job=job, proc=proc, log=log)
 
 
+def check_clips(con, running: dict) -> None:
+    """running: 지금 자르는 영상 {"clip", "proc", "out"} 하나, 없으면 빈 dict."""
+    if running:
+        rc = running["proc"].poll()
+        if rc is None:
+            return
+        c = running["clip"]
+        if rc == 0:
+            db.update_clip(con, c["id"], status="done", path=str(running["out"]), finished_at=db.now())
+        else:
+            err = running["proc"].stderr.read().decode(errors="replace")[-500:]
+            db.update_clip(con, c["id"], status="error", error=f"ffmpeg 종료 코드 {rc}\n{err}", finished_at=db.now())
+        print(f"[영상 자르기] 검색 {c['search_id']} 사진 {c['idx']}: {'끝남' if rc == 0 else '오류'}", flush=True)
+        running.clear()
+    c = db.claim_clip(con)
+    if c is None:
+        return
+    try:
+        proc, out = clips.start(c)
+    except OSError as e:
+        db.update_clip(con, c["id"], status="error", error=str(e), finished_at=db.now())
+        return
+    running.update(clip=c, proc=proc, out=out)
+
+
 def main() -> None:
     con = db.connect()
     db.requeue_running_prep(con)
     db.requeue_running_zone_jobs(con)
+    db.requeue_running_clips(con)
     delete_videos(con)
     sync(con)
     scanned = time.monotonic()
     searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
     prep: dict = {}
     zone_run: dict = {}
+    clip_run: dict = {}
     lock = ShutdownLock()
     while True:
         delete_videos(con)
@@ -232,6 +260,7 @@ def main() -> None:
         check_searches(con, searches)
         check_prep(con, prep)
         check_zones(con, zone_run)
+        check_clips(con, clip_run)
         lock.hold(db.has_pending(con))
         if time.monotonic() - scanned > SCAN_EVERY_S:
             sync(con)

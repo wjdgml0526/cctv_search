@@ -258,3 +258,41 @@ def test_zone_card_is_multi_choice(client, tmp_path):
     client.post(f"/searches/{sid}/questions/{qid}", data={"choices": ["0", "2"]})
     with db.opened() as con:
         assert db.unwritten_answers(con, sid)[0]["answer"] == [0, 2]
+
+
+def test_result_page_csv_zip_and_clip(client, tmp_path):
+    import io
+    import zipfile
+
+    sid = _search_with_photos(tmp_path)
+    with db.opened() as con:
+        db.update_search(con, sid, status="done", result="found", model="gpt-6.1-terra")
+        con.execute("UPDATE search_photos SET video = '000000', start_ms = 30000, end_ms = 32000")
+        db.add_question(con, sid, "q.json", {"text": "?", "options": ["찾았다", "없다"], "multi": False, "default": None,
+                                             "data": {"kind": "hits", "photos": [1]}})
+        db.answer_question(con, db.open_question(con, sid)["id"], [0])
+    assert 'href="/searches/1/result"' in client.get("/searches").text  # 끝난 검색은 결과로
+    assert "결과 보기" in client.get(f"/searches/{sid}").text
+    page = client.get(f"/searches/{sid}/result").text
+    sure = page[page.index("사람이 확인한 장면"):page.index("점수순 후보")]
+    assert "이유 1" in sure and "이유 0" not in sure
+    assert "/hdd/000000" in page and "gpt-6.1-terra" in page and "몇 초 다를 수" in page
+    assert page.index("이유 1", page.index("점수순 후보")) < page.index("이유 0", page.index("점수순 후보"))
+    csv_text = client.get(f"/searches/{sid}/result.csv").content.decode("utf-8-sig")
+    lines = csv_text.splitlines()
+    assert lines[0].startswith("순위,점수,시각") and lines[1].startswith("1,0.90,") and ",예," in lines[1]
+    z = zipfile.ZipFile(io.BytesIO(client.get(f"/searches/{sid}/confirmed.zip").content))
+    assert [zipfile.Path(z, n).read_bytes() for n in z.namelist()] == [b"jpg1"]
+
+    r = client.post(f"/searches/{sid}/clips/1").text
+    assert "자르는 중" in r and 'hx-trigger="every 1s"' in r
+    with db.opened() as con:
+        c = db.get_clip(con, sid, 1)
+        assert c["start_s"] == 21.0
+        out = tmp_path / "c.mp4"
+        out.write_bytes(b"mp4")
+        db.update_clip(con, c["id"], status="done", path=str(out))
+    r = client.get(f"/searches/{sid}/clips/1").text
+    assert "<video" in r and "hx-trigger" not in r
+    assert client.get(f"/searches/{sid}/clips/1/video.mp4").content == b"mp4"
+    assert "없는 사진입니다" in client.post(f"/searches/{sid}/clips/9").text

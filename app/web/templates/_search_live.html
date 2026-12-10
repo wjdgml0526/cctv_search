@@ -8,6 +8,7 @@
       <span class="sst sst-{{ kind }}">{{ state }}</span>
       <span class="hint">{% for line in video_label %}{{ line }}{% if not loop.last %} · {% endif %}{% endfor %}</span>
       {% if s.tier %}<span class="hint">{{ s.tier }}번째 점수 묶음을 보는 중</span>{% endif %}
+      {% if s.status in ("done", "error") %}<a class="button result-link" href="/searches/{{ s.id }}/result">결과 보기</a>{% endif %}
     </div>
     <div class="progress-line">
       {% if pct is not none %}<div class="bar"><div style="width: {{ pct }}%"></div></div>{% endif %}

@@ -129,7 +129,8 @@ def photo_rows(state: dict, known: dict[int, float | None], tracks: dict, starts
         out.append({
             "idx": idx, "seq": seq, "track_id": tid, "photo": photo, "p": a.get("p"),
             "reason": a.get("reason") or a.get("error") or "", "answers": attrs + list(a.get("attributes") or []),
-            "label": label, "dense": int(idx in dense),
+            "label": label, "dense": int(idx in dense), "video": video_of(tid),
+            "start_ms": t.start_ms if t else None, "end_ms": t.end_ms if t else None,
         })
         seq += 1
     return out

@@ -193,3 +193,46 @@ def test_resume_only_errored_search(con):
     assert db.resume_search(con, sid)
     s = db.claim_search(con)
     assert s["id"] == sid and s["state_path"] == "a.state.json" and s["error"] is None
+
+
+def _photos(con, sid):
+    rows = [
+        {"idx": 0, "seq": 0, "track_id": "000000-001-1", "photo": "a.jpg", "p": 0.4, "reason": "", "answers": [], "label": "", "dense": 0,
+         "video": "000000", "start_ms": 30000, "end_ms": 34000},
+        {"idx": 1, "seq": 1, "track_id": "000000-001-1", "photo": "b.jpg", "p": 0.9, "reason": "", "answers": [], "label": "", "dense": 0,
+         "video": "000000", "start_ms": 30000, "end_ms": 34000},
+        {"idx": 2, "seq": 2, "track_id": "000000-002-1", "photo": "c.jpg", "p": 0.7, "reason": "", "answers": [], "label": "", "dense": 1,
+         "video": "000000", "start_ms": 2000, "end_ms": 4000},
+        {"idx": 3, "seq": 3, "track_id": "000000-003-1", "photo": "d.jpg", "p": None, "reason": "", "answers": [], "label": "", "dense": 0},
+    ]
+    db.upsert_photos(con, sid, rows)
+
+
+def test_confirmed_and_best_per_track(con):
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    _photos(con, sid)
+    assert [p["idx"] for p in db.best_per_track(con, sid)] == [1, 2, 3]
+    q = {"text": "?", "options": ["a", "b", "c"], "multi": False, "default": None}
+    db.add_question(con, sid, "h.json", q | {"data": {"kind": "hits", "photos": [1]}})
+    db.add_question(con, sid, "m.json", q | {"data": {"kind": "maybe", "scenes": [[0, 2]]}})
+    db.add_question(con, sid, "n.json", q | {"data": {"kind": "hits", "photos": [3]}})
+    paths = db.question_paths(con, sid)
+    db.answer_question(con, paths["h.json"]["id"], [0])
+    db.answer_question(con, paths["m.json"]["id"], [0])
+    db.answer_question(con, paths["n.json"]["id"], [1])  # "없다"는 확인한 장면이 아니다
+    assert [p["idx"] for p in db.confirmed_photos(con, sid)] == [1, 2, 0]
+
+
+def test_request_clip_centers_on_track(con):
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    _photos(con, sid)
+    c = db.request_clip(con, sid, 1)
+    assert (c["source"], c["start_s"], c["length_s"], c["status"]) == ("/hdd/000000/CH02.avi", 22.0, 20.0, "queued")
+    assert db.request_clip(con, sid, 2)["start_s"] == 0.0  # 영상 처음보다 앞으로 가지 않는다
+    assert db.request_clip(con, sid, 3) == "원본 영상을 찾을 수 없습니다."
+    assert db.has_pending(con)
+    got = db.claim_clip(con)
+    db.update_clip(con, got["id"], status="error", error="x")
+    assert db.request_clip(con, sid, 1)["status"] == "queued"  # 오류였으면 다시 줄 세운다
+    db.update_clip(con, got["id"], status="done", path="o.mp4")
+    assert db.request_clip(con, sid, 1)["status"] == "done"  # 다 자른 것은 그대로

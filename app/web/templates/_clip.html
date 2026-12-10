@@ -1,0 +1,16 @@
+{# 영상 보기 칸: 자르는 동안 1초마다 다시 읽고, 다 자르면 재생기로 바뀐다 #}
+<div class="clip" id="clip-{{ idx }}"
+  {% if clip and clip.status in ("queued", "running") %}hx-get="/searches/{{ sid }}/clips/{{ idx }}" hx-trigger="every 1s" hx-swap="outerHTML"{% endif %}>
+  {% if error %}
+  <span class="swhy">{{ error }}</span>
+  {% elif not clip %}
+  <button type="button" class="small" hx-post="/searches/{{ sid }}/clips/{{ idx }}" hx-target="#clip-{{ idx }}" hx-swap="outerHTML">영상 보기 (앞뒤 10초)</button>
+  {% elif clip.status in ("queued", "running") %}
+  <span class="hint">영상을 자르는 중…</span>
+  {% elif clip.status == "done" %}
+  <video controls autoplay muted playsinline src="/searches/{{ sid }}/clips/{{ idx }}/video.mp4"></video>
+  {% else %}
+  <span class="swhy">영상을 자르지 못했습니다: {{ (clip.error or "").splitlines()[0] }}</span>
+  <button type="button" class="small" hx-post="/searches/{{ sid }}/clips/{{ idx }}" hx-target="#clip-{{ idx }}" hx-swap="outerHTML">다시 시도</button>
+  {% endif %}
+</div>

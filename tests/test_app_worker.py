@@ -408,3 +408,27 @@ def test_sync_search_moves_questions_answers_and_photos(tmp_path, monkeypatch):
     assert db.open_question(con, sid) is None
     assert db.question_paths(con, sid)[str(q2)]["answered_by"] == "command"
     assert {p["idx"]: p["p"] for p in db.list_photos(con, sid)} == {0: 0.9, 1: 0.3}
+
+
+def test_check_clips_cuts_browser_mp4(tmp_path, monkeypatch):
+    import subprocess
+
+    from app.worker import clips
+
+    src = tmp_path / "v.avi"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=10",
+                    "-c:v", "libx264", str(src)], check=True)
+    monkeypatch.setattr(clips, "OUT_DIR", tmp_path / "clips")
+    con = db.connect(tmp_path / "app.sqlite")
+    con.execute("INSERT INTO clips (search_id, idx, source, start_s, length_s, status, created_at) VALUES (1, 5, ?, 1, 2, 'queued', 'x')", (str(src),))
+    con.execute("INSERT INTO clips (search_id, idx, source, start_s, length_s, status, created_at) VALUES (1, 6, '/없음.avi', 0, 2, 'queued', 'x')")
+    running: dict = {}
+    worker.check_clips(con, running)
+    running["proc"].wait()
+    worker.check_clips(con, running)  # 끝난 것을 적고 다음 것(원본 없음)을 가져간다
+    a, b = db.get_clip(con, 1, 5), db.get_clip(con, 1, 6)
+    assert a["status"] == "done" and a["path"] == str(tmp_path / "clips" / "1-5.mp4")
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_name,width",
+                          "-of", "csv=p=0", a["path"]], capture_output=True, text=True, check=True).stdout.split()
+    assert out[0] == "h264,320" and abs(float(out[1]) - 2) < 0.3
+    assert b["status"] == "error" and "원본 영상이 없습니다" in b["error"]
