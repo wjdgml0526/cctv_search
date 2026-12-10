@@ -1,12 +1,13 @@
-"""영상 관리(화면 5): 영상마다 전처리 상태, 서버 폴더에서 영상 골라 전처리 걸기, 오류 다시 시도."""
+"""영상 관리(화면 5): 영상마다 전처리 상태, 서버 폴더에서 영상 골라 전처리 걸기, 오류 다시 시도,
+카메라별 구역 보기·다시 만들기."""
 
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app import db
@@ -56,12 +57,32 @@ def source_groups(sources: list[dict]) -> list[dict]:
     return [{"dir": d, "files": fs} for d, fs in sorted(by_dir.items())]
 
 
+def zone_cards(videos: list[dict], zones: dict[str, dict], jobs: dict[str, dict], blocked: set[str]) -> list[dict]:
+    """카메라마다 카드 하나. 영상은 있는데 구역이 없는 카메라도 보인다."""
+    count: dict[str, int] = defaultdict(int)
+    for v in videos:
+        count[v["camera"]] += 1
+    cards = []
+    for cam in sorted(set(count) | set(zones)):
+        z, job = zones.get(cam), jobs.get(cam)
+        busy = bool(job and job["status"] in ("queued", "running"))
+        cards.append({
+            "camera": cam, "zone": z, "videos": count.get(cam, 0), "job": job, "busy": busy,
+            "blocked": cam in blocked, "can_build": count.get(cam, 0) > 0 and not busy and cam not in blocked,
+            "made": f"{datetime.fromisoformat(z['made_at']):%Y-%m-%d %H:%M}" if z and z["made_at"] else None,
+        })
+    return cards
+
+
 def _context(con) -> dict:
-    rows = video_rows(db.list_videos(con), db.prep_jobs_by_video(con))
+    videos = db.list_videos(con)
+    rows = video_rows(videos, db.prep_jobs_by_video(con))
     sources = db.new_sources(con)
     uploads = [u | {"pct": int(received(u["id"]) * 100 / u["size"])} for u in db.uploads_to_show(con)]
-    active = any(r["active"] for r in rows) or any(u["status"] == "uploaded" for u in uploads)
-    return {"rows": rows, "active": active, "uploads": uploads,
+    cards = zone_cards(videos, db.list_zones(con), db.latest_zone_jobs(con), db.cameras_in_running_searches(con))
+    active = (any(r["active"] for r in rows) or any(u["status"] == "uploaded" for u in uploads)
+              or any(c["busy"] for c in cards))
+    return {"rows": rows, "active": active, "uploads": uploads, "cards": cards,
             "sources": source_groups(sources), "source_count": len(sources)}
 
 
@@ -101,3 +122,24 @@ def retry(key: str):
 
 def _error(request: Request, con, message: str) -> HTMLResponse:
     return templates.TemplateResponse(request, "videos.html", _context(con) | {"error": message}, status_code=400)
+
+
+@router.post("/zones/{camera}/rebuild")
+def rebuild_zones(request: Request, camera: str):
+    with db.opened() as con:
+        if camera in db.cameras_in_running_searches(con):
+            return _error(request, con, f"{camera} 영상으로 도는 검색이 있어 지금은 구역을 다시 만들 수 없습니다. 검색이 끝난 뒤 다시 눌러 주세요.")
+        if not db.videos_of_camera(con, camera):
+            return _error(request, con, f"{camera}의 영상이 없습니다.")
+        db.add_zone_job(con, camera)  # 이미 줄 서 있으면 아무것도 안 한다
+    return RedirectResponse("/videos", status_code=303)
+
+
+@router.get("/zones/{camera}/overlay.jpg")
+def zone_overlay(camera: str):
+    """구역을 칠한 그림. 경로는 작업자가 zones 표에 적은 것만 보낸다."""
+    with db.opened() as con:
+        z = db.get_zone(con, camera)
+    if not z or not z["overlay"] or not Path(z["overlay"]).is_file():
+        raise HTTPException(404, "구역 그림이 없습니다")
+    return FileResponse(z["overlay"], media_type="image/jpeg")

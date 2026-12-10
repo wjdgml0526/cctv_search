@@ -11,6 +11,8 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
 - prep_jobs: 영상 하나의 전처리 단계 하나 = 한 줄. 앞 단계가 끝난 것만 작업자가 가져간다.
 - uploads: 브라우저로 올리는 영상 하나 = 한 줄. 웹이 조각을 받아 다 받으면 uploaded로 바꾸고,
   작업자가 영상을 등록해 registered로 바꾼다.
+- zones: 카메라별 구역(이름 목록, 만든 날짜, 그림 경로). 작업자가 구역 폴더를 훑어 채운다.
+- zone_jobs: 구역 다시 만들기 하나 = 한 줄. 웹이 넣고 작업자가 한 번에 하나씩 돌린다.
 - searches: 검색 하나 = 한 줄. 웹이 queued로 넣고, 작업자가 running으로 바꿔 가져간다.
 """
 
@@ -71,6 +73,24 @@ CREATE TABLE IF NOT EXISTS uploads (
     status      TEXT NOT NULL,      -- uploading / uploaded / registered / error / canceled
     error       TEXT,
     created_at  TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS zones (
+    camera      TEXT PRIMARY KEY,
+    names       TEXT NOT NULL,      -- 구역 이름 목록(JSON)
+    model       TEXT,
+    made_at     TEXT,               -- 구역 파일을 만든 시각
+    overlay     TEXT                -- 구역을 칠한 그림 경로
+);
+CREATE TABLE IF NOT EXISTS zone_jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    camera      TEXT NOT NULL,
+    status      TEXT NOT NULL,      -- queued / running / done / error
+    backup      TEXT,               -- 다시 만들기 전에 보관한 폴더. 실패하면 여기서 되돌린다
+    log_path    TEXT,
+    error       TEXT,
+    created_at  TEXT NOT NULL,
+    started_at  TEXT,
     finished_at TEXT
 );
 CREATE TABLE IF NOT EXISTS searches (
@@ -279,6 +299,81 @@ def uploads_to_show(con: sqlite3.Connection) -> list[dict]:
     )]
 
 
+# --- zones ---
+
+
+def set_zones(con: sqlite3.Connection, zones: list[dict]) -> None:
+    """작업자가 구역 폴더를 훑은 결과로 통째로 바꾼다."""
+    with transaction(con):
+        con.execute("DELETE FROM zones")
+        con.executemany(
+            """INSERT INTO zones (camera, names, model, made_at, overlay)
+               VALUES (:camera, :names, :model, :made_at, :overlay)""",
+            [z | {"names": json.dumps(z["names"], ensure_ascii=False)} for z in zones],
+        )
+
+
+def list_zones(con: sqlite3.Connection) -> dict[str, dict]:
+    return {r["camera"]: dict(r) | {"names": json.loads(r["names"])} for r in con.execute("SELECT * FROM zones")}
+
+
+def get_zone(con: sqlite3.Connection, camera: str) -> dict | None:
+    return list_zones(con).get(camera)
+
+
+def add_zone_job(con: sqlite3.Connection, camera: str) -> int | None:
+    """구역 다시 만들기를 줄 세운다. 그 카메라에 이미 줄 선 작업이 있으면 None."""
+    with transaction(con):
+        if con.execute(
+            "SELECT 1 FROM zone_jobs WHERE camera = ? AND status IN ('queued', 'running')", (camera,)
+        ).fetchone():
+            return None
+        return con.execute(
+            "INSERT INTO zone_jobs (camera, status, created_at) VALUES (?, 'queued', ?)", (camera, now())
+        ).lastrowid
+
+
+def claim_zone_job(con: sqlite3.Connection) -> dict | None:
+    row = con.execute(
+        """UPDATE zone_jobs SET status = 'running', started_at = ?, error = NULL
+           WHERE id = (SELECT id FROM zone_jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+           RETURNING *""",
+        (now(),),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_zone_job(con: sqlite3.Connection, job_id: int, **fields) -> None:
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    con.execute(f"UPDATE zone_jobs SET {cols} WHERE id = ?", (*fields.values(), job_id))
+
+
+def requeue_running_zone_jobs(con: sqlite3.Connection) -> int:
+    """작업자가 다시 떴을 때 하다 만 작업을 다시 한다. 보관한 폴더(backup)는 그대로 둔다."""
+    return con.execute("UPDATE zone_jobs SET status = 'queued', started_at = NULL WHERE status = 'running'").rowcount
+
+
+def latest_zone_jobs(con: sqlite3.Connection) -> dict[str, dict]:
+    """카메라마다 가장 최근 작업."""
+    out: dict[str, dict] = {}
+    for r in con.execute("SELECT * FROM zone_jobs ORDER BY id"):
+        out[r["camera"]] = dict(r)
+    return out
+
+
+def cameras_in_running_searches(con: sqlite3.Connection) -> set[str]:
+    """도는 검색이 쓰는 영상의 카메라들. 검색은 구역 이름을 저장해 두고 쓰므로, 도는 동안 구역을 바꾸면 안 된다."""
+    keys = {k for r in con.execute("SELECT videos FROM searches WHERE status = 'running'") for k in json.loads(r["videos"])}
+    if not keys:
+        return set()
+    rows = con.execute(f"SELECT DISTINCT camera FROM videos WHERE key IN ({','.join('?' * len(keys))})", list(keys))
+    return {r["camera"] for r in rows}
+
+
+def videos_of_camera(con: sqlite3.Connection, camera: str) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM videos WHERE camera = ? ORDER BY start_at, key", (camera,))]
+
+
 # --- prep_jobs ---
 
 
@@ -388,10 +483,11 @@ def update_search(con: sqlite3.Connection, search_id: int, **fields) -> None:
 
 
 def has_pending(con: sqlite3.Connection) -> bool:
-    """도는 중이거나 앞으로 돌 검색·전처리가 있으면 True(작업자가 재부팅을 막는 기준).
+    """도는 중이거나 앞으로 돌 검색·전처리·구역 다시 만들기가 있으면 True(작업자가 재부팅을 막는 기준).
     앞 단계가 오류로 멈춘 영상의 queued 단계는 저절로 돌지 않으므로 세지 않는다."""
     return bool(
         con.execute("SELECT 1 FROM searches WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
+        or con.execute("SELECT 1 FROM zone_jobs WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute(
             """SELECT 1 FROM prep_jobs j WHERE j.status = 'running' OR (j.status = 'queued' AND NOT EXISTS (
                    SELECT 1 FROM prep_jobs p WHERE p.video_key = j.video_key AND p.seq < j.seq AND p.status = 'error'))

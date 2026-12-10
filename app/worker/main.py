@@ -8,14 +8,15 @@
 - 브라우저로 다 올라간 파일은 바로 등록하고 전처리를 줄 세운다.
 - 작업자가 꺼졌다 다시 뜨면 running이던 검색은 상태 파일에서 이어 가고, 하다 만 전처리 단계는 다시 한다.
   그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
-- 검색·전처리가 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
+- 구역 줄: 영상 관리에서 누른 구역 다시 만들기를 한 번에 하나씩 돌린다(terra 호출, GPU 안 씀).
+- 검색·전처리·구역 작업이 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
 """
 
 import time
 from pathlib import Path
 
 from app import db
-from app.worker import prep_job, search_job
+from app.worker import prep_job, search_job, zones
 from app.worker.shutdown_lock import ShutdownLock
 from app.worker.videos import is_ready, scan, scan_sources, source_info
 
@@ -29,6 +30,7 @@ def sync(con) -> None:
     videos, warnings = scan(zones_dir=Path(search_job.ZONES_DIR))
     db.upsert_videos(con, videos)
     db.set_sources(con, scan_sources())
+    db.set_zones(con, zones.scan_zones())
     for w in warnings:
         print(f"영상: {w}", flush=True)
     if added := db.ensure_prep_jobs(con):
@@ -110,18 +112,64 @@ def check_prep(con, running: dict) -> None:
     running.update(job=job, proc=proc, log=log)
 
 
+def refresh_camera(con, camera: str) -> None:
+    """구역이 바뀐 뒤 구역 표와 그 카메라 영상의 검색 가능 여부를 맞춘다."""
+    db.set_zones(con, zones.scan_zones())
+    zdir = Path(search_job.ZONES_DIR)
+    for v in db.videos_of_camera(con, camera):
+        db.set_ready(con, v["key"], is_ready(Path(v["tracks_file"]), camera, zdir))
+
+
+def check_zones(con, running: dict) -> None:
+    """running: 지금 도는 구역 작업 {"job", "proc", "log"} 하나, 없으면 빈 dict."""
+    if running:
+        rc = running["proc"].poll()
+        if rc is None:
+            return
+        job = running["job"]
+        if rc == 0:
+            fields = {"status": "done"}
+        else:
+            zones.restore(job["camera"], job["backup"])
+            fields = {"status": "error", "error": f"종료 코드 {rc}\n{search_job._tail(running['log'])}"}
+        db.update_zone_job(con, job["id"], **fields, finished_at=db.now())
+        refresh_camera(con, job["camera"])
+        print(f"[구역 {job['camera']}] {fields['status']}", flush=True)
+        running.clear()
+    job = db.claim_zone_job(con)
+    if job is None:
+        return
+    sources = [v["source"] for v in db.videos_of_camera(con, job["camera"])]
+    try:
+        if not sources:
+            raise ValueError("이 카메라의 영상이 없다")
+        if not job["backup"]:  # 다시 뜬 작업은 처음에 보관한 것을 그대로 쓴다
+            job["backup"] = zones.backup(job["camera"])
+            db.update_zone_job(con, job["id"], backup=job["backup"])
+        proc, log = zones.start(job, sources)
+    except Exception as e:  # noqa: BLE001
+        db.update_zone_job(con, job["id"], status="error", error=f"시작 실패: {e!r}", finished_at=db.now())
+        return
+    db.update_zone_job(con, job["id"], log_path=log)
+    print(f"[구역 {job['camera']}] 다시 만들기 시작(영상 {len(sources)}개) → {log}", flush=True)
+    running.update(job=job, proc=proc, log=log)
+
+
 def main() -> None:
     con = db.connect()
     db.requeue_running_prep(con)
+    db.requeue_running_zone_jobs(con)
     sync(con)
     scanned = time.monotonic()
     searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
     prep: dict = {}
+    zone_run: dict = {}
     lock = ShutdownLock()
     while True:
         register_uploads(con)
         check_searches(con, searches)
         check_prep(con, prep)
+        check_zones(con, zone_run)
         lock.hold(db.has_pending(con))
         if time.monotonic() - scanned > SCAN_EVERY_S:
             sync(con)

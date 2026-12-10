@@ -1,0 +1,41 @@
+{% set zjob = {"queued": "다시 만들기 기다림", "running": "다시 만드는 중", "error": "다시 만들기 실패", "done": ""} %}
+<h2 class="zones-title">카메라별 구역</h2>
+<p class="hint zones-hint">검색은 이 구역 이름으로 후보 점수를 매깁니다. 다시 만들면 terra를 한 번 부릅니다(약 10원).</p>
+<div class="zones">
+  {% for c in cards %}
+  <section class="zcard {% if not c.zone %}zcard-none{% endif %}">
+    {% if c.zone and c.zone.overlay %}
+    <a href="/zones/{{ c.camera }}/overlay.jpg?v={{ c.zone.made_at }}" target="_blank">
+      <img src="/zones/{{ c.camera }}/overlay.jpg?v={{ c.zone.made_at }}" alt="{{ c.camera }} 구역 그림" loading="lazy">
+    </a>
+    {% else %}
+    <div class="zph">구역 없음</div>
+    {% endif %}
+    <div class="zbody">
+      <div class="zhead">
+        <strong>{{ c.camera }}</strong>
+        <span class="hint">
+          {% if c.zone %}구역 {{ c.zone.names | length }}개 · {{ c.made }} 만듦{% else %}영상 {{ c.videos }}개{% endif %}
+        </span>
+      </div>
+      {% if c.zone %}
+      <div class="znames">{% for n in c.zone.names %}<span>{{ n }}</span>{% endfor %}</div>
+      {% endif %}
+      {% if c.job and zjob[c.job.status] %}
+      <p class="zstate zstate-{{ c.job.status }}">{{ zjob[c.job.status] }}</p>
+      {% if c.job.status == "error" %}
+      <details class="verr"><summary>오류 자세히 (구역은 전으로 되돌렸습니다)</summary><pre class="error-log">{{ c.job.error }}</pre></details>
+      {% endif %}
+      {% endif %}
+      {% if c.blocked %}
+      <p class="hint">이 카메라 영상으로 도는 검색이 있어, 끝난 뒤 다시 만들 수 있습니다.</p>
+      {% elif c.can_build %}
+      <form method="post" action="/zones/{{ c.camera }}/rebuild"
+            data-confirm="{{ c.camera }} 구역을 terra로 다시 나눕니다(약 10원). 지금 구역은 보관해 둡니다. 할까요?">
+        <button type="submit" class="small">{{ "다시 만들기" if c.zone else "만들기" }}</button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
+  {% endfor %}
+</div>

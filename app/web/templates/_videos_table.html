@@ -42,4 +42,5 @@
   {% elif not uploads %}
   <p class="empty">아직 넣은 영상이 없습니다. "영상 올리기"나 "서버 폴더에서 고르기"로 넣어 주세요.</p>
   {% endif %}
+  {% if cards %}{% include "_zones.html" %}{% endif %}
 </section>

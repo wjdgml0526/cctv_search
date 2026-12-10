@@ -6,6 +6,13 @@
   <title>{% block title %}cctv_search{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
   <script src="{{ url_for('static', path='htmx.min.js') }}" defer></script>
+  <script>
+    // data-confirm이 있는 폼은 보내기 전에 묻는다(htmx로 바뀐 폼에도 걸리도록 문서에 건다)
+    document.addEventListener("submit", (e) => {
+      const msg = e.target.dataset && e.target.dataset.confirm;
+      if (msg && !confirm(msg)) e.preventDefault();
+    });
+  </script>
 </head>
 <body>
   <header class="top">
