@@ -282,3 +282,7 @@ uv run ruff check .       # 기존 파일에 8개 남아 있다(새로 짠 코�
 ### 데이터
 
 - 시험에는 [MEVA](https://mevadata.org/) 공개 데이터(Kitware, CC BY 4.0)의 실외 클립 10개를 썼다. 레포에는 넣지 않았다.
+
+### 라이선스
+
+코드는 MIT 라이선스다([LICENSE](LICENSE)). MEVA 데이터는 이 라이선스와 별개로 CC BY 4.0을 따른다.
