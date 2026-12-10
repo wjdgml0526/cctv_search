@@ -76,9 +76,10 @@ button[type=submit].small { color: var(--fg); font-weight: normal; white-space: 
 .src-why { flex-basis: 100%; color: var(--danger); font-size: 0.8rem; padding-left: 24px; }
 
 .vtable { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
-.vrow { display: grid; grid-template-columns: minmax(180px, 1.6fr) repeat(5, minmax(84px, 1fr)) 90px; gap: 8px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line); font-size: 0.9rem; min-width: 760px; }
+.vrow { display: grid; grid-template-columns: minmax(180px, 1.6fr) repeat(5, minmax(84px, 1fr)) 170px; gap: 8px; align-items: center; padding: 10px 16px; border-top: 1px solid var(--line); font-size: 0.9rem; min-width: 840px; }
 .vhead { border-top: 0; color: var(--muted); font-size: 0.8rem; font-weight: 600; }
 .vrow-error { background: #fbf4f3; }
+.vact { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .st { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; }
 .st-done { background: #ddf0e3; color: #1d5b33; }
 .st-running { background: #dce6fa; color: #163a88; font-weight: 600; }

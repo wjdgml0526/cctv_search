@@ -138,3 +138,26 @@ def test_retry_requeues_error(client):
     client.post("/videos/c/retry")
     with db.opened() as con:
         assert db.prep_jobs_by_video(con)["c"]["motion"]["status"] == "queued"
+
+
+def test_delete_queues_and_shows_deleting(client):
+    page = client.get("/videos")
+    assert "/videos/000000/delete" in page.text and "원본은 서버 폴더에 남아" in page.text
+    r = client.post("/videos/000000/delete", follow_redirects=False)
+    assert r.status_code == 303
+    page = client.get("/videos/table")
+    assert "지우는 중" in page.text and 'hx-trigger="every 3s"' in page.text
+    assert 'value="000000"' not in client.get("/searches/new").text
+
+
+def test_delete_refused_while_searching(client):
+    with db.opened() as con:
+        db.add_search(con, "x", ["000000"], 0, 0.5)
+    r = client.post("/videos/000000/delete")
+    assert r.status_code == 400 and "도는 검색" in r.text
+
+
+def test_delete_warns_uploaded_original(client):
+    with db.opened() as con:
+        db.upsert_videos(con, [video("up1") | {"source": str(db.UPLOAD_DIR / "up1.avi")}])
+    assert "올린 원본 파일까지" in client.get("/videos").text

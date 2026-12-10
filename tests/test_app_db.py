@@ -144,3 +144,43 @@ def test_has_pending_skips_stages_stuck_behind_error(con):
     job = db.claim_prep_job(con)
     db.update_prep_job(con, job["id"], status="error")
     assert not db.has_pending(con)  # 뒤 단계는 queued로 남지만 저절로 돌지 않는다
+
+
+def test_request_delete_blocks_while_in_use(con):
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    assert "검색(#" in db.request_delete(con, "000000")
+    db.update_search(con, sid, status="done")
+    con.execute("INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES ('000000', 0, 'motion', 'running', 'x')")
+    assert "전처리가 진행 중" in db.request_delete(con, "000000")
+    con.execute("DELETE FROM prep_jobs")
+    db.add_zone_job(con, "CH02")
+    assert "구역을 다시 만드는 중" in db.request_delete(con, "000000")
+    assert db.get_video(con, "000000")["deleting"] == 0
+    assert "없습니다" in db.request_delete(con, "999999")
+
+
+def test_request_delete_drops_queued_stages_and_hides_video(con):
+    con.execute("INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES ('000000', 4, 'zones', 'queued', 'x')")
+    assert db.request_delete(con, "000000") is None
+    assert db.claim_prep_job(con) is None
+    assert [v["key"] for v in db.list_videos(con, ready_only=True)] == ["010000"]
+    assert [v["key"] for v in db.videos_of_camera(con, "CH02")] == ["010000"]
+    with pytest.raises(ValueError):
+        db.add_search(con, "x", ["000000"], 0, 0.5)
+    assert db.has_pending(con)
+    assert [v["key"] for v in db.videos_to_delete(con)] == ["000000"]
+
+
+def test_forget_video_removes_rows(con):
+    db.set_sources(con, [src("/hdd/000000/CH02.avi", "000000")])
+    db.forget_video(con, "000000", source_removed=True)
+    assert db.get_video(con, "000000") is None
+    assert con.execute("SELECT count(*) FROM sources").fetchone()[0] == 0
+
+
+def test_is_uploaded(tmp_path):
+    up = tmp_path / "uploads"
+    assert db.is_uploaded(str(up / "a.avi"), up)
+    assert db.is_uploaded(str(up / "CH02-1" / "CH02.avi"), up)
+    assert not db.is_uploaded(str(up), up)
+    assert not db.is_uploaded(str(tmp_path / "000000" / "CH02.avi"), up)

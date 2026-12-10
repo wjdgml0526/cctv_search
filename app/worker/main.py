@@ -9,6 +9,7 @@
 - 작업자가 꺼졌다 다시 뜨면 running이던 검색은 상태 파일에서 이어 가고, 하다 만 전처리 단계는 다시 한다.
   그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
 - 구역 줄: 영상 관리에서 누른 구역 다시 만들기를 한 번에 하나씩 돌린다(terra 호출, GPU 안 씀).
+- 지우기: 영상 관리에서 지우기를 누른 영상의 파일을 지우고 표에서 뺀다.
 - 검색·전처리·구역 작업이 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
 """
 
@@ -18,7 +19,7 @@ from pathlib import Path
 from app import db
 from app.worker import prep_job, search_job, zones
 from app.worker.shutdown_lock import ShutdownLock
-from app.worker.videos import is_ready, scan, scan_sources, source_info
+from app.worker.videos import is_ready, remove_files, scan, scan_sources, source_info
 
 MAX_SEARCHES = 4
 POLL_S = 2.0
@@ -50,6 +51,18 @@ def register_uploads(con) -> None:
             continue
         db.update_upload(con, u["id"], status="registered")
         print(f"[업로드] {u['name']} 등록 → 전처리 줄 세움", flush=True)
+
+
+def delete_videos(con) -> None:
+    """지우기를 누른 영상. 파일을 먼저 지우고 줄을 뺀다(줄부터 빼면 다음 훑기에 다시 들어온다)."""
+    for v in db.videos_to_delete(con):
+        try:
+            removed = remove_files(v)
+        except OSError as e:
+            print(f"[지우기] {v['key']} 실패, 다음에 다시 함: {e}", flush=True)
+            continue
+        db.forget_video(con, v["key"], removed)
+        print(f"[지우기] {v['key']}{' (원본 포함)' if removed else ''}", flush=True)
 
 
 def launch(con, search: dict):
@@ -159,6 +172,7 @@ def main() -> None:
     con = db.connect()
     db.requeue_running_prep(con)
     db.requeue_running_zone_jobs(con)
+    delete_videos(con)
     sync(con)
     scanned = time.monotonic()
     searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
@@ -166,6 +180,7 @@ def main() -> None:
     zone_run: dict = {}
     lock = ShutdownLock()
     while True:
+        delete_videos(con)
         register_uploads(con)
         check_searches(con, searches)
         check_prep(con, prep)

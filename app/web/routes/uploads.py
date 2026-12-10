@@ -11,7 +11,6 @@
 """
 
 import asyncio
-import os
 import re
 import shutil
 import uuid
@@ -27,7 +26,7 @@ from app import db
 
 router = APIRouter()
 
-UPLOAD_DIR = Path(os.environ.get("CCTV_UPLOAD_DIR", "/hdd/data/cctv_data/uploads"))
+UPLOAD_DIR = db.UPLOAD_DIR
 CHUNK_MAX = 16 * 1024 * 1024  # 브라우저는 8MB씩 보낸다
 _locks: dict[str, asyncio.Lock] = {}
 

@@ -27,10 +27,18 @@
     {% for s in r.stages %}
     <span><span class="st st-{{ s.status }}" {% if s.error %}title="{{ s.error }}"{% endif %}>{{ marks[s.status] }}</span></span>
     {% endfor %}
-    <span>
+    <span class="vact">
+      {% if r.deleting %}<span class="hint">지우는 중</span>
+      {% else %}
       {% if r.error %}
       <form method="post" action="/videos/{{ r.key }}/retry"><button type="submit" class="small">다시 시도</button></form>
       {% elif r.ready %}<span class="hint">검색 가능</span>{% endif %}
+      {% if not r.running %}
+      <form method="post" action="/videos/{{ r.key }}/delete"
+        data-confirm="{% if r.uploaded %}이 영상과 전처리 결과, 올린 원본 파일까지 지웁니다. 되돌릴 수 없습니다. 지울까요?{% else %}이 영상을 목록에서 빼고 전처리 결과를 지웁니다. 원본은 서버 폴더에 남아 다시 넣을 수 있습니다. 지울까요?{% endif %}">
+        <button type="submit" class="small">지우기</button></form>
+      {% endif %}
+      {% endif %}
     </span>
   </div>
   {% if r.error %}

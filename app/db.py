@@ -7,6 +7,7 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
 표
 - videos: 등록한 영상. ready=1이면 전처리(구역까지)가 끝나 검색에 쓸 수 있다.
   작업자가 cache/를 훑어 채우고, 영상 관리에서 고른 영상은 웹이 ready=0으로 넣는다(웹은 cache/를 읽지 않는다).
+  deleting=1이면 웹에서 지우기를 눌렀다. 작업자가 파일을 지우고 줄을 뺀다.
 - sources: 작업자가 서버 폴더에서 찾은 영상 파일. 영상 관리의 "서버 폴더에서 고르기" 목록이다.
 - prep_jobs: 영상 하나의 전처리 단계 하나 = 한 줄. 앞 단계가 끝난 것만 작업자가 가져간다.
 - uploads: 브라우저로 올리는 영상 하나 = 한 줄. 웹이 조각을 받아 다 받으면 uploaded로 바꾸고,
@@ -30,6 +31,9 @@ DB_PATH = Path(os.environ.get("CCTV_DB", "data/app.sqlite"))
 PREP_STAGES = ("motion", "sweep", "candidates", "track", "zones")
 # 영상 파일로 보는 확장자(서버 폴더 훑기, 업로드)
 VIDEO_EXT = (".avi", ".mp4", ".mkv", ".mov")
+# 브라우저로 올린 영상을 두는 폴더. 서버 폴더 훑기가 보는 폴더 안이다.
+# 웹(받기)과 작업자(지우기)가 같이 쓴다. 여기 있는 원본만 영상을 지울 때 같이 지운다
+UPLOAD_DIR = Path(os.environ.get("CCTV_UPLOAD_DIR", "/hdd/data/cctv_data/uploads"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -40,7 +44,8 @@ CREATE TABLE IF NOT EXISTS videos (
     duration_s  REAL,
     tracks_file TEXT NOT NULL,      -- 검색에 넘길 트랙 파일(전처리 전에도 정해진 경로)
     ready       INTEGER NOT NULL DEFAULT 0,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    deleting    INTEGER NOT NULL DEFAULT 0  -- 지우기를 눌렀다(작업자가 지울 때까지 1)
 );
 CREATE TABLE IF NOT EXISTS sources (
     path        TEXT PRIMARY KEY,   -- 서버의 영상 파일 경로
@@ -135,6 +140,8 @@ def _migrate(con: sqlite3.Connection) -> None:
     if "ready" not in cols:
         # 이 칸이 생기기 전의 videos는 전처리가 끝난 영상만 담았다
         con.execute("ALTER TABLE videos ADD COLUMN ready INTEGER NOT NULL DEFAULT 1")
+    if "deleting" not in cols:
+        con.execute("ALTER TABLE videos ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0")
 
 
 @contextmanager
@@ -183,7 +190,7 @@ def upsert_videos(con: sqlite3.Connection, videos: list[dict]) -> None:
 
 
 def list_videos(con: sqlite3.Connection, ready_only: bool = False) -> list[dict]:
-    where = "WHERE ready = 1" if ready_only else ""
+    where = "WHERE ready = 1 AND deleting = 0" if ready_only else ""
     return [dict(r) for r in con.execute(f"SELECT * FROM videos {where} ORDER BY camera, start_at, key")]
 
 
@@ -197,6 +204,53 @@ def set_ready(con: sqlite3.Connection, key: str, ready: bool, duration_s: float 
         "UPDATE videos SET ready = ?, duration_s = COALESCE(?, duration_s), updated_at = ? WHERE key = ?",
         (int(ready), duration_s, now(), key),
     )
+
+
+def is_uploaded(source: str, upload_dir: Path | None = None) -> bool:
+    """브라우저로 올린 원본인가(경로만 본다. 파일을 읽지 않는다)."""
+    up = upload_dir or UPLOAD_DIR
+    return Path(source).is_relative_to(up) and Path(source) != up
+
+
+def request_delete(con: sqlite3.Connection, key: str) -> str | None:
+    """지우기를 줄 세운다. 지금 지울 수 없으면 그 이유를 돌려준다.
+
+    막는 경우: 그 영상으로 도는(기다리는 것 포함) 검색이 있다(전처리 결과를 읽는다),
+    전처리 단계가 진행 중이다(파일을 쓰고 있다), 그 카메라의 구역을 다시 만드는 중이다(원본을 읽는다).
+    기다리는 전처리 단계는 지운다.
+    """
+    with transaction(con):
+        v = con.execute("SELECT * FROM videos WHERE key = ?", (key,)).fetchone()
+        if v is None:
+            return f"{key} 영상이 없습니다."
+        if v["deleting"]:
+            return None
+        for r in con.execute("SELECT id, videos FROM searches WHERE status IN ('queued', 'running')"):
+            if key in json.loads(r["videos"]):
+                return f"이 영상으로 도는 검색(#{r['id']})이 있어 지금은 지울 수 없습니다. 검색이 끝난 뒤 다시 눌러 주세요."
+        if con.execute("SELECT 1 FROM prep_jobs WHERE video_key = ? AND status = 'running'", (key,)).fetchone():
+            return "전처리가 진행 중이라 지금은 지울 수 없습니다. 지금 단계가 끝난 뒤 다시 눌러 주세요."
+        if con.execute(
+            "SELECT 1 FROM zone_jobs WHERE camera = ? AND status IN ('queued', 'running')", (v["camera"],)
+        ).fetchone():
+            return f"{v['camera']} 구역을 다시 만드는 중이라 지금은 지울 수 없습니다. 끝난 뒤 다시 눌러 주세요."
+        con.execute("DELETE FROM prep_jobs WHERE video_key = ? AND status = 'queued'", (key,))
+        con.execute("UPDATE videos SET deleting = 1, updated_at = ? WHERE key = ?", (now(), key))
+    return None
+
+
+def videos_to_delete(con: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM videos WHERE deleting = 1 ORDER BY updated_at")]
+
+
+def forget_video(con: sqlite3.Connection, key: str, source_removed: bool) -> None:
+    """파일을 지운 영상의 줄을 뺀다. 원본까지 지웠으면 서버 폴더 목록에서도 뺀다."""
+    with transaction(con):
+        v = con.execute("SELECT source FROM videos WHERE key = ?", (key,)).fetchone()
+        con.execute("DELETE FROM prep_jobs WHERE video_key = ?", (key,))
+        con.execute("DELETE FROM videos WHERE key = ?", (key,))
+        if v and source_removed:
+            con.execute("DELETE FROM sources WHERE path = ?", (v["source"],))
 
 
 # --- sources ---
@@ -371,7 +425,10 @@ def cameras_in_running_searches(con: sqlite3.Connection) -> set[str]:
 
 
 def videos_of_camera(con: sqlite3.Connection, camera: str) -> list[dict]:
-    return [dict(r) for r in con.execute("SELECT * FROM videos WHERE camera = ? ORDER BY start_at, key", (camera,))]
+    """지우는 중인 영상은 뺀다."""
+    return [dict(r) for r in con.execute(
+        "SELECT * FROM videos WHERE camera = ? AND deleting = 0 ORDER BY start_at, key", (camera,)
+    )]
 
 
 # --- prep_jobs ---
@@ -442,7 +499,7 @@ def add_search(con: sqlite3.Connection, prompt: str, video_keys: list[str], max_
     rows = {
         r["key"]: r["tracks_file"]
         for r in con.execute(
-            f"SELECT key, tracks_file FROM videos WHERE ready = 1 AND key IN ({','.join('?' * len(keys))})", keys
+            f"SELECT key, tracks_file FROM videos WHERE ready = 1 AND deleting = 0 AND key IN ({','.join('?' * len(keys))})", keys
         )
     }
     if missing := [k for k in keys if k not in rows]:
@@ -483,11 +540,12 @@ def update_search(con: sqlite3.Connection, search_id: int, **fields) -> None:
 
 
 def has_pending(con: sqlite3.Connection) -> bool:
-    """도는 중이거나 앞으로 돌 검색·전처리·구역 다시 만들기가 있으면 True(작업자가 재부팅을 막는 기준).
+    """도는 중이거나 앞으로 돌 검색·전처리·구역 다시 만들기·영상 지우기가 있으면 True(작업자가 재부팅을 막는 기준).
     앞 단계가 오류로 멈춘 영상의 queued 단계는 저절로 돌지 않으므로 세지 않는다."""
     return bool(
         con.execute("SELECT 1 FROM searches WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute("SELECT 1 FROM zone_jobs WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
+        or con.execute("SELECT 1 FROM videos WHERE deleting = 1 LIMIT 1").fetchone()
         or con.execute(
             """SELECT 1 FROM prep_jobs j WHERE j.status = 'running' OR (j.status = 'queued' AND NOT EXISTS (
                    SELECT 1 FROM prep_jobs p WHERE p.video_key = j.video_key AND p.seq < j.seq AND p.status = 'error'))

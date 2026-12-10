@@ -3,14 +3,16 @@
 - scan: 트랙까지 만든 영상(cache/candidates/<영상>/tracks.json). 그 카메라의 구역 파일까지 있으면 ready.
   원본 경로는 cache/motion/<영상>.json의 source에서 읽고, 카메라·시작 시각은 원본에서 구한다.
 - scan_sources: 서버 폴더(CCTV_VIDEO_ROOTS)의 영상 파일. 영상 관리의 "서버 폴더에서 고르기" 목록이 된다.
+- remove_files: 지우기를 누른 영상의 전처리 결과(와 브라우저로 올린 원본)를 지운다.
 """
 
 import json
 import os
+import shutil
 from collections import defaultdict
 from pathlib import Path
 
-from app.db import VIDEO_EXT
+from app.db import UPLOAD_DIR, VIDEO_EXT, is_uploaded
 from cctv.video import camera_key, start_time_or_none, video_key
 
 ROOTS = [Path(p) for p in os.environ.get("CCTV_VIDEO_ROOTS", "/hdd/data/cctv_data:/hdd/data/meva/videos").split(":") if p]
@@ -68,3 +70,36 @@ def source_info(p: Path, same: list[Path] = ()) -> dict:
         "size_bytes": p.stat().st_size,
         "conflict": f"같은 이름({key})의 파일이 또 있다: {', '.join(map(str, same))}" if same else None,
     }
+
+
+def cache_paths(key: str, cache: Path = Path("cache")) -> list[Path]:
+    """영상 하나의 전처리 결과. 구역은 카메라 단위라 다른 영상과 같이 쓰므로 넣지 않는다."""
+    return [
+        cache / "motion" / f"{key}.json",
+        cache / "sweep" / f"{key}.json",
+        cache / "candidates" / key,
+        cache / "tracks" / f"{key}.json",  # 아래 셋은 예전 배치 검색이 만든 것
+        cache / "grids" / key,
+        cache / "grids_action" / key,
+        cache / "sheets" / key,
+    ]
+
+
+def _remove(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p)
+    else:
+        p.unlink(missing_ok=True)
+
+
+def remove_files(video: dict, cache: Path = Path("cache"), upload_dir: Path | None = None) -> bool:
+    """전처리 결과를 지운다. 원본은 브라우저로 올린 것만 지운다(서버 폴더 원본은 되살릴 수 없다).
+    원본을 지웠으면 True. smi와 함께 올려 폴더에 담긴 원본은 그 폴더째 지운다."""
+    upload_dir = upload_dir or UPLOAD_DIR
+    for p in cache_paths(video["key"], cache):
+        _remove(p)
+    if not is_uploaded(video["source"], upload_dir):
+        return False
+    src = Path(video["source"])
+    _remove(src.parent if src.parent != upload_dir else src)
+    return True

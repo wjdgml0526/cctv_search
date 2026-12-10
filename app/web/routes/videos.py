@@ -1,5 +1,5 @@
 """영상 관리(화면 5): 영상마다 전처리 상태, 서버 폴더에서 영상 골라 전처리 걸기, 오류 다시 시도,
-카메라별 구역 보기·다시 만들기."""
+영상 지우기, 카메라별 구역 보기·다시 만들기."""
 
 from collections import defaultdict
 from datetime import datetime
@@ -42,7 +42,9 @@ def video_rows(videos: list[dict], jobs: dict[str, dict[str, dict]]) -> list[dic
         rows.append({
             "key": v["key"], "camera": v["camera"], "label": video_label(v), "ready": bool(v["ready"]),
             "stages": stages, "error": any(s["status"] == "error" for s in stages),
-            "active": any(s["status"] in ("queued", "running") for s in stages),
+            "active": any(s["status"] in ("queued", "running") for s in stages) or bool(v["deleting"]),
+            "deleting": bool(v["deleting"]), "uploaded": db.is_uploaded(v["source"]),
+            "running": any(s["status"] == "running" for s in stages),
         })
     # 하는 중이거나 오류인 영상을 위로
     return sorted(rows, key=lambda r: (not (r["active"] or r["error"]), r["camera"], r["label"]))
@@ -61,7 +63,8 @@ def zone_cards(videos: list[dict], zones: dict[str, dict], jobs: dict[str, dict]
     """카메라마다 카드 하나. 영상은 있는데 구역이 없는 카메라도 보인다."""
     count: dict[str, int] = defaultdict(int)
     for v in videos:
-        count[v["camera"]] += 1
+        if not v["deleting"]:
+            count[v["camera"]] += 1
     cards = []
     for cam in sorted(set(count) | set(zones)):
         z, job = zones.get(cam), jobs.get(cam)
@@ -117,6 +120,15 @@ def register(request: Request, paths: Annotated[list[str], Form()] = []):  # noq
 def retry(key: str):
     with db.opened() as con:
         db.retry_video(con, key)
+    return RedirectResponse("/videos", status_code=303)
+
+
+@router.post("/videos/{key}/delete")
+def delete(request: Request, key: str):
+    """지우기를 줄 세운다. 파일은 작업자가 지운다(웹은 cache/를 건드리지 않는다)."""
+    with db.opened() as con:
+        if why := db.request_delete(con, key):
+            return _error(request, con, why)
     return RedirectResponse("/videos", status_code=303)
 
 

@@ -258,3 +258,61 @@ def test_shutdown_lock_gives_up_when_denied(monkeypatch):
     lock.hold(True)  # 실패를 알리고 더는 시도하지 않는다
     lock.hold(True)
     assert len(started) == 1 and not lock.available
+
+
+def fake_cache(cache: Path, key: str) -> None:
+    write(cache / "motion" / f"{key}.json", {})
+    write(cache / "sweep" / f"{key}.json", {})
+    write(cache / "candidates" / key / "tracks.json", {})
+    write(cache / "sheets" / key / "a.json", {})
+
+
+def test_delete_keeps_server_original_and_other_videos(tmp_path, monkeypatch):
+    from app.worker import videos
+
+    cache, up = tmp_path / "cache", tmp_path / "uploads"
+    original = tmp_path / "000000" / "CH02.avi"
+    original.parent.mkdir()
+    original.write_bytes(b"v")
+    fake_cache(cache, "000000")
+    fake_cache(cache, "010000")
+    write(cache / "zones_terra" / "CH02.json", {})
+    monkeypatch.setattr(worker, "remove_files", lambda v: videos.remove_files(v, cache, up))
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000") | {"source": str(original)}, video("010000")])
+    db.request_delete(con, "000000")
+    worker.delete_videos(con)
+    assert db.get_video(con, "000000") is None and db.get_video(con, "010000")
+    assert original.exists()
+    assert not any(p.exists() for p in videos.cache_paths("000000", cache))
+    assert (cache / "candidates" / "010000" / "tracks.json").exists()
+    assert (cache / "zones_terra" / "CH02.json").exists()
+
+
+def test_delete_removes_uploaded_original(tmp_path):
+    from app.worker.videos import remove_files
+
+    up = tmp_path / "uploads"
+    with_smi = up / "CH02-20261210-141640" / "CH02.avi"
+    plain = up / "clip-20261210-141640.avi"
+    other = up / "other.avi"
+    for f in (with_smi, with_smi.with_suffix(".smi"), plain, other):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"v")
+    assert remove_files({"key": "a", "source": str(with_smi)}, tmp_path / "cache", up)
+    assert not with_smi.parent.exists()
+    assert remove_files({"key": "b", "source": str(plain)}, tmp_path / "cache", up)
+    assert not plain.exists() and other.exists() and up.exists()
+
+
+def test_delete_retries_later_when_files_fail(tmp_path, monkeypatch):
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000")])
+    db.request_delete(con, "000000")
+
+    def fail(v):
+        raise OSError("권한 없음")
+
+    monkeypatch.setattr(worker, "remove_files", fail)
+    worker.delete_videos(con)
+    assert db.get_video(con, "000000")["deleting"] == 1
