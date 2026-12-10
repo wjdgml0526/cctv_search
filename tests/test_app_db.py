@@ -129,3 +129,18 @@ def test_ensure_prep_jobs_for_unready_video_without_jobs(con):
     db.upsert_videos(con, [video("z") | {"ready": 0}])
     assert db.ensure_prep_jobs(con) == ["z"]
     assert db.ensure_prep_jobs(con) == []
+
+
+def test_has_pending_skips_stages_stuck_behind_error(con):
+    assert not db.has_pending(con)
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    assert db.has_pending(con)  # 줄 선 검색
+    db.update_search(con, sid, status="done")
+    assert not db.has_pending(con)
+
+    db.set_sources(con, [{"path": "/v/clip.mp4", "key": "clip", "camera": "clip", "start_at": None, "size_bytes": 1}])
+    db.register_videos(con, ["/v/clip.mp4"])
+    assert db.has_pending(con)  # 줄 선 전처리
+    job = db.claim_prep_job(con)
+    db.update_prep_job(con, job["id"], status="error")
+    assert not db.has_pending(con)  # 뒤 단계는 queued로 남지만 저절로 돌지 않는다

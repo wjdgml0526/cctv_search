@@ -385,3 +385,16 @@ def running_searches(con: sqlite3.Connection) -> list[dict]:
 def update_search(con: sqlite3.Connection, search_id: int, **fields) -> None:
     cols = ", ".join(f"{k} = ?" for k in fields)
     con.execute(f"UPDATE searches SET {cols} WHERE id = ?", (*fields.values(), search_id))
+
+
+def has_pending(con: sqlite3.Connection) -> bool:
+    """도는 중이거나 앞으로 돌 검색·전처리가 있으면 True(작업자가 재부팅을 막는 기준).
+    앞 단계가 오류로 멈춘 영상의 queued 단계는 저절로 돌지 않으므로 세지 않는다."""
+    return bool(
+        con.execute("SELECT 1 FROM searches WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
+        or con.execute(
+            """SELECT 1 FROM prep_jobs j WHERE j.status = 'running' OR (j.status = 'queued' AND NOT EXISTS (
+                   SELECT 1 FROM prep_jobs p WHERE p.video_key = j.video_key AND p.seq < j.seq AND p.status = 'error'))
+               LIMIT 1"""
+        ).fetchone()
+    )

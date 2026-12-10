@@ -211,3 +211,50 @@ def test_zones_skipped_when_camera_has_zones(tmp_path, monkeypatch):
     worker.check_prep(con, {})
     assert db.prep_jobs_by_video(con)["u"]["zones"]["status"] == "done"
     assert db.get_video(con, "u")["ready"] == 1
+
+
+def test_shutdown_lock_holds_only_while_busy(monkeypatch):
+    from app.worker import shutdown_lock
+
+    started, killed = [], []
+
+    class Proc:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(shutdown_lock.shutil, "which", lambda name: "/usr/bin/systemd-inhibit")
+    monkeypatch.setattr(shutdown_lock.subprocess, "Popen", lambda cmd, **kw: started.append(cmd) or Proc())
+    monkeypatch.setattr(shutdown_lock.os, "killpg", lambda pid, sig: killed.append(pid))
+    lock = shutdown_lock.ShutdownLock()
+    lock.hold(False)
+    assert started == []
+    lock.hold(True)
+    lock.hold(True)  # 이미 걸려 있으면 다시 걸지 않는다
+    assert len(started) == 1 and "--mode=block" in started[0]
+    lock.hold(False)
+    assert killed == [4321] and lock.proc is None
+
+
+def test_shutdown_lock_gives_up_when_denied(monkeypatch):
+    from app.worker import shutdown_lock
+
+    started = []
+
+    class Denied:
+        pid = 1
+
+        def poll(self):
+            return 1  # Access denied 등으로 바로 끝났다
+
+    monkeypatch.setattr(shutdown_lock.shutil, "which", lambda name: "/usr/bin/systemd-inhibit")
+    monkeypatch.setattr(shutdown_lock.subprocess, "Popen", lambda cmd, **kw: started.append(cmd) or Denied())
+    lock = shutdown_lock.ShutdownLock()
+    lock.hold(True)
+    lock.hold(True)  # 실패를 알리고 더는 시도하지 않는다
+    lock.hold(True)
+    assert len(started) == 1 and not lock.available

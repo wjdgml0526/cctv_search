@@ -8,6 +8,7 @@
 - 브라우저로 다 올라간 파일은 바로 등록하고 전처리를 줄 세운다.
 - 작업자가 꺼졌다 다시 뜨면 running이던 검색은 상태 파일에서 이어 가고, 하다 만 전처리 단계는 다시 한다.
   그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
+- 검색·전처리가 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
 """
 
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from app import db
 from app.worker import prep_job, search_job
+from app.worker.shutdown_lock import ShutdownLock
 from app.worker.videos import is_ready, scan, scan_sources, source_info
 
 MAX_SEARCHES = 4
@@ -115,10 +117,12 @@ def main() -> None:
     scanned = time.monotonic()
     searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
     prep: dict = {}
+    lock = ShutdownLock()
     while True:
         register_uploads(con)
         check_searches(con, searches)
         check_prep(con, prep)
+        lock.hold(db.has_pending(con))
         if time.monotonic() - scanned > SCAN_EVERY_S:
             sync(con)
             scanned = time.monotonic()
