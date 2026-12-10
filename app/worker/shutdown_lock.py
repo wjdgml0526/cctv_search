@@ -1,6 +1,6 @@
 """작업이 남아 있는 동안 서버 재부팅을 막는다(systemd inhibitor lock).
 
-서버의 재부팅 타이머(reboot-if-needed, 매일 04:30)는 `systemctl reboot --check-inhibitors=yes`로 재부팅하므로
+서버의 재부팅 타이머(reboot-if-needed, 매일 04:30)는 재부팅 전에 shutdown을 막는 block 잠금이 있는지 보므로
 잠금이 걸려 있으면 그날은 재부팅하지 않는다. 잠금은 systemd-inhibit 프로세스가 살아 있는 동안만 걸린다.
 """
 
