@@ -68,15 +68,71 @@ def progress(search: dict, root: Path | None = None) -> dict:
         st = json.loads(Path(search["state_path"]).read_text())
     except (OSError, ValueError, TypeError):
         return out
-    dense = {i for sc in st.get("scenes", []) for i in sc.get("dense", [])}
+    dense = dense_ids(st)
     answers = st.get("answers", {})
     usage = st.get("usage", {}).values()
+    tiers = [int(k[1:].split(":")[0]) for c in st.get("chunks", []) if (k := str(c.get("key", ""))).startswith("t")]
     return out | {
+        "tier": tiers[-1] + 1 if tiers else None,
         "judged": sum(int(i) not in dense for i in answers),
         "hits": sum((a.get("p") or 0) >= st.get("threshold", 0.5) for a in answers.values()),
         "prompt_tokens": sum(u.get("prompt_tokens", 0) for u in usage),
         "completion_tokens": sum(u.get("completion_tokens", 0) for u in usage),
     }
+
+
+def dense_ids(state: dict) -> set[int]:
+    """애매한 장면을 촘촘히 다시 본 사진 번호들."""
+    return {i for sc in state.get("scenes", []) for i in sc.get("dense", [])}
+
+
+def read_state(search: dict) -> dict | None:
+    try:
+        return json.loads(Path(search["state_path"]).read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def question_files(search: dict, root: Path | None = None) -> list[tuple[str, dict, list[int] | None]]:
+    """이 검색의 질문 파일들: (경로, 질문, 답 또는 None). 쓰다 만 파일은 다음에 읽는다."""
+    out = []
+    for p in sorted(ask_dir(search, root).glob("*.json")):
+        if p.name.endswith(".answer.json"):
+            continue
+        try:
+            q = json.loads(p.read_text())
+            a = p.with_suffix(".answer.json")
+            out.append((str(p), q, json.loads(a.read_text()) if a.exists() else None))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def photo_rows(state: dict, known: dict[int, float | None], tracks: dict, starts: dict) -> list[dict]:
+    """상태 파일의 판단 중 아직 옮기지 않은 것(또는 실패했다가 점수가 생긴 것)을 search_photos 줄로.
+
+    tracks: 트랙 id → Track(시각 계산용), starts: 영상 이름 → 녹화 시작 시각(모르면 None).
+    """
+    from cctv.search import video_of
+    from cctv.video import clock
+
+    dense, items, out = dense_ids(state), state.get("items", []), []
+    seq = len(known)
+    for i, a in state.get("answers", {}).items():
+        idx = int(i)
+        if idx in known and not (known[idx] is None and a.get("p") is not None):
+            continue
+        tid, photo = items[idx][0], items[idx][1]
+        t, start = tracks.get(tid), starts.get(video_of(tid))
+        label = f"{clock(start, t.start_ms)}–{clock(start, t.end_ms)}" if t else ""
+        attrs = [{"name": "대상", "answer": a["subject"]}] if a.get("subject") else []
+        out.append({
+            "idx": idx, "seq": seq, "track_id": tid, "photo": photo, "p": a.get("p"),
+            "reason": a.get("reason") or a.get("error") or "", "answers": attrs + list(a.get("attributes") or []),
+            "label": label, "dense": int(idx in dense),
+        })
+        seq += 1
+    return out
 
 
 def outcome(search: dict, returncode: int) -> dict:

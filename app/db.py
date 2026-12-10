@@ -16,6 +16,9 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
 - zone_jobs: 구역 다시 만들기 하나 = 한 줄. 웹이 넣고 작업자가 한 번에 하나씩 돌린다.
 - searches: 검색 하나 = 한 줄. 웹이 queued로 넣고, 작업자가 running으로 바꿔 가져간다.
   도는 동안 작업자가 상태 파일을 읽어 본 장수·기준 이상 장수·토큰·답을 기다리는 질문을 적는다.
+- questions: 검색이 사람에게 묻는 질문 하나 = 한 줄. 작업자가 질문 파일을 옮겨 오고, 웹이 답을 적으면
+  작업자가 답 파일을 써서 검색이 이어 간다. 명령(scripts.answer)으로 답한 것도 작업자가 옮겨 온다.
+- search_photos: 검색이 판단한 사진 하나 = 한 줄. 작업자가 상태 파일에서 옮겨 온다. 진행 화면의 결과 목록이다.
 """
 
 import json
@@ -119,7 +122,37 @@ CREATE TABLE IF NOT EXISTS searches (
     hits        INTEGER NOT NULL DEFAULT 0,  -- 점수 기준 이상인 사진 수
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,  -- 화면에 보여 주지 않는 사용량 기록
     completion_tokens INTEGER NOT NULL DEFAULT 0,
-    asking      TEXT                -- 답을 기다리는 질문 파일. 없으면 NULL
+    asking      TEXT,               -- 답을 기다리는 질문 파일. 없으면 NULL
+    tier        INTEGER             -- 지금 보는 점수 묶음(1부터)
+);
+CREATE TABLE IF NOT EXISTS questions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    search_id   INTEGER NOT NULL,
+    path        TEXT NOT NULL UNIQUE,  -- 질문 파일. 답 파일은 같은 이름의 .answer.json
+    kind        TEXT,               -- zone / hits / maybe / budget / failed ...
+    text        TEXT NOT NULL,
+    options     TEXT NOT NULL,      -- 선택지(JSON)
+    multi       INTEGER NOT NULL,
+    defaults    TEXT,               -- 미리 고른 번호들(JSON)
+    data        TEXT,               -- 화면에 보여 줄 것: 카메라, 사진 번호(JSON)
+    answer      TEXT,               -- 고른 번호들(JSON). 답하기 전에는 NULL
+    answered_by TEXT,               -- web / command
+    written     INTEGER NOT NULL DEFAULT 0,  -- 답 파일을 썼다
+    asked_at    TEXT NOT NULL,
+    answered_at TEXT
+);
+CREATE TABLE IF NOT EXISTS search_photos (
+    search_id   INTEGER NOT NULL,
+    idx         INTEGER NOT NULL,   -- 상태 파일 items의 번호(질문의 사진 번호와 같다)
+    seq         INTEGER NOT NULL,   -- 들어온 순서
+    track_id    TEXT NOT NULL,
+    photo       TEXT NOT NULL,      -- 사진 경로
+    p           REAL,               -- 점수 0~1. 판단 실패면 NULL
+    reason      TEXT,
+    answers     TEXT,               -- 대상·조건별 답(JSON)
+    label       TEXT,               -- 시각(실제 시각, 모르면 경과 시간)
+    dense       INTEGER NOT NULL DEFAULT 0,  -- 애매한 장면을 촘촘히 다시 본 사진
+    PRIMARY KEY (search_id, idx)
 );
 """
 
@@ -131,6 +164,7 @@ ADDED_COLUMNS = [
     ("searches", "prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("searches", "completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("searches", "asking", "TEXT"),
+    ("searches", "tier", "INTEGER"),
 ]
 
 
@@ -574,6 +608,104 @@ def resume_search(con: sqlite3.Connection, search_id: int) -> bool:
            WHERE id = ? AND status = 'error'""",
         (search_id,),
     ).rowcount == 1
+
+
+# --- questions ---
+
+
+def _question(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    d = dict(row)
+    for k in ("options", "defaults", "data", "answer"):
+        d[k] = json.loads(d[k]) if d[k] is not None else None
+    return d
+
+
+def add_question(con: sqlite3.Connection, search_id: int, path: str, q: dict) -> None:
+    """질문 파일 하나를 옮겨 온다. 이미 옮겼으면 아무것도 안 한다."""
+    data = q.get("data") or {}
+    con.execute(
+        """INSERT OR IGNORE INTO questions (search_id, path, kind, text, options, multi, defaults, data, asked_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (search_id, path, data.get("kind"), q["text"], json.dumps(q["options"], ensure_ascii=False), int(bool(q["multi"])),
+         json.dumps(q["default"]) if q.get("default") is not None else None, json.dumps(data, ensure_ascii=False), now()),
+    )
+
+
+def question_paths(con: sqlite3.Connection, search_id: int) -> dict[str, dict]:
+    return {r["path"]: _question(r) for r in con.execute("SELECT * FROM questions WHERE search_id = ?", (search_id,))}
+
+
+def open_question(con: sqlite3.Connection, search_id: int) -> dict | None:
+    """아직 답하지 않은 질문(검색은 한 번에 하나만 묻는다)."""
+    return _question(con.execute(
+        "SELECT * FROM questions WHERE search_id = ? AND answer IS NULL ORDER BY id DESC LIMIT 1", (search_id,)
+    ).fetchone())
+
+
+def answer_question(con: sqlite3.Connection, question_id: int, nums: list[int], by: str = "web") -> str | None:
+    """답을 적는다. 받을 수 없는 답이면 그 이유."""
+    q = _question(con.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone())
+    if q is None:
+        return "없는 질문입니다."
+    if q["answer"] is not None:
+        return "이미 답한 질문입니다."
+    nums = list(dict.fromkeys(nums))
+    if not nums or any(not 0 <= i < len(q["options"]) for i in nums) or (not q["multi"] and len(nums) > 1):
+        return "하나 이상 골라 주세요." if not nums else "고를 수 없는 답입니다."
+    con.execute(
+        "UPDATE questions SET answer = ?, answered_by = ?, answered_at = ?, written = ? WHERE id = ? AND answer IS NULL",
+        (json.dumps(nums), by, now(), int(by != "web"), question_id),
+    )
+    return None
+
+
+def unwritten_answers(con: sqlite3.Connection, search_id: int) -> list[dict]:
+    """웹에서 답했지만 아직 답 파일을 쓰지 않은 질문."""
+    return [_question(r) for r in con.execute(
+        "SELECT * FROM questions WHERE search_id = ? AND answer IS NOT NULL AND written = 0", (search_id,)
+    )]
+
+
+def mark_written(con: sqlite3.Connection, question_id: int) -> None:
+    con.execute("UPDATE questions SET written = 1 WHERE id = ?", (question_id,))
+
+
+# --- search_photos ---
+
+
+def upsert_photos(con: sqlite3.Connection, search_id: int, rows: list[dict]) -> None:
+    con.executemany(
+        """INSERT INTO search_photos (search_id, idx, seq, track_id, photo, p, reason, answers, label, dense)
+           VALUES (:search_id, :idx, :seq, :track_id, :photo, :p, :reason, :answers, :label, :dense)
+           ON CONFLICT (search_id, idx) DO UPDATE SET p = excluded.p, reason = excluded.reason,
+               answers = excluded.answers""",
+        [r | {"search_id": search_id, "answers": json.dumps(r.get("answers") or [], ensure_ascii=False)} for r in rows],
+    )
+
+
+def photo_scores(con: sqlite3.Connection, search_id: int) -> dict[int, float | None]:
+    """옮겨 온 사진 번호 → 점수(판단 실패를 다시 보내 점수가 생겼는지 보려고)."""
+    return {r["idx"]: r["p"] for r in con.execute("SELECT idx, p FROM search_photos WHERE search_id = ?", (search_id,))}
+
+
+def _photo(row: sqlite3.Row) -> dict:
+    return dict(row) | {"answers": json.loads(row["answers"] or "[]")}
+
+
+def list_photos(con: sqlite3.Connection, search_id: int, order: str = "score") -> list[dict]:
+    by = "p IS NULL, p DESC, seq" if order == "score" else "seq DESC"
+    return [_photo(r) for r in con.execute(f"SELECT * FROM search_photos WHERE search_id = ? ORDER BY {by}", (search_id,))]
+
+
+def photos_by_idx(con: sqlite3.Connection, search_id: int, idx: list[int]) -> dict[int, dict]:
+    if not idx:
+        return {}
+    rows = con.execute(
+        f"SELECT * FROM search_photos WHERE search_id = ? AND idx IN ({','.join('?' * len(idx))})", [search_id, *idx]
+    )
+    return {r["idx"]: _photo(r) for r in rows}
 
 
 def has_pending(con: sqlite3.Connection) -> bool:

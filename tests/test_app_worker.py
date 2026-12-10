@@ -329,7 +329,7 @@ def test_progress_reads_state_and_question(tmp_path):
                          "live": {"prompt_tokens": 1000, "completion_tokens": 50}}})
     s = {"id": 3, "state_path": str(st)}
     assert search_job.progress(s, tmp_path / "ask") == {
-        "asking": None, "judged": 3, "hits": 2, "prompt_tokens": 1100, "completion_tokens": 60}
+        "asking": None, "tier": None, "judged": 3, "hits": 2, "prompt_tokens": 1100, "completion_tokens": 60}
     q = tmp_path / "ask" / "3" / "20261210-090000-abcdef.json"
     write(q, {"text": "?", "options": ["a"], "multi": False, "default": None})
     write(tmp_path / "ask" / "4" / "other.json", {})  # 다른 검색의 질문은 보지 않는다
@@ -361,3 +361,50 @@ def test_check_searches_records_progress_then_outcome(tmp_path, monkeypatch):
     worker.check_searches(con, procs)
     got = db.get_search(con, sid)
     assert (got["status"], got["result"], got["asking"]) == ("done", "found", None) and not procs
+
+
+def test_sync_search_moves_questions_answers_and_photos(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000"), video("clip", start=None)])
+    sid = db.add_search(con, "x", ["000000", "clip"], 0, 0.5)
+    s = db.claim_search(con) | {"state_path": str(tmp_path / "s.state.json")}
+    monkeypatch.setattr(search_job, "ASK_ROOT", tmp_path / "ask")
+    monkeypatch.setattr(worker, "search_tracks", lambda s: {
+        "000000-001-1": SimpleNamespace(start_ms=61000, end_ms=63000),
+        "clip-002-1": SimpleNamespace(start_ms=5000, end_ms=6000)})
+    write(Path(s["state_path"]), {"threshold": 0.5, "items": [
+        ["000000-001-1", "cache/sheets/000000/a.jpg", 0], ["clip-002-1", "cache/sheets/clip/b.jpg", 0]],
+        "answers": {"0": {"p": 0.9, "reason": "있다", "subject": "yes", "attributes": [{"name": "든", "answer": "yes"}]},
+                    "1": {}}, "chunks": [{"key": "t0:0"}], "usage": {}})
+    q1 = tmp_path / "ask" / str(sid) / "a.json"
+    write(q1, {"text": "찾았나요?", "options": ["찾았다", "없다"], "multi": False, "default": None,
+               "data": {"kind": "hits", "photos": [0]}})
+    worker.sync_search(con, s)
+    q = db.open_question(con, sid)
+    assert (q["kind"], q["data"]["photos"]) == ("hits", [0])
+    photos = {p["idx"]: p for p in db.list_photos(con, sid)}
+    assert photos[0]["label"] == "00:01:01–00:01:03" and photos[0]["p"] == 0.9
+    assert photos[0]["answers"] == [{"name": "대상", "answer": "yes"}, {"name": "든", "answer": "yes"}]
+    assert photos[1]["label"] == "+00:00:05–+00:00:06" and photos[1]["p"] is None
+    got = db.get_search(con, sid)
+    assert (got["asking"], got["tier"], got["judged"]) == (str(q1), 1, 2)
+
+    # 웹에서 답하면 답 파일을 쓴다
+    db.answer_question(con, q["id"], [1])
+    worker.sync_search(con, s)
+    assert json.loads(q1.with_suffix(".answer.json").read_text()) == [1] and not db.unwritten_answers(con, sid)
+    assert db.get_search(con, sid)["asking"] is None
+
+    # 명령으로 답한 질문도 옮겨 와 화면에서 닫힌다. 실패했던 사진이 점수를 받으면 고친다
+    q2 = tmp_path / "ask" / str(sid) / "b.json"
+    write(q2, {"text": "더 볼까요?", "options": ["보내기", "그만"], "multi": False, "default": None, "data": {"kind": "budget"}})
+    q2.with_suffix(".answer.json").write_text("[0]")
+    st = json.loads(Path(s["state_path"]).read_text())
+    st["answers"]["1"] = {"p": 0.3, "reason": "다시 봄"}
+    write(Path(s["state_path"]), st)
+    worker.sync_search(con, s)
+    assert db.open_question(con, sid) is None
+    assert db.question_paths(con, sid)[str(q2)]["answered_by"] == "command"
+    assert {p["idx"]: p["p"] for p in db.list_photos(con, sid)} == {0: 0.9, 1: 0.3}

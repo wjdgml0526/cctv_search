@@ -14,6 +14,7 @@
 """
 
 import time
+from datetime import datetime
 from pathlib import Path
 
 from app import db
@@ -74,13 +75,58 @@ def launch(con, search: dict):
     return search_job.start(search)
 
 
+_tracks: dict[int, dict] = {}  # 검색 번호 → {트랙 id: Track}. 사진 시각 계산용, 검색마다 한 번 읽는다
+
+
+def search_tracks(s: dict) -> dict:
+    if s["id"] not in _tracks:
+        from cctv.track import load_tracks
+
+        found = {}
+        for f in s["tracks"]:
+            try:
+                found |= {t.id: t for t in load_tracks(Path(f))}
+            except (OSError, ValueError) as e:
+                print(f"[검색 {s['id']}] 트랙을 못 읽음(시각 없이 보여 줌): {f} {e}", flush=True)
+        _tracks[s["id"]] = found
+    return _tracks[s["id"]]
+
+
+def sync_search(con, s: dict) -> None:
+    """도는 검색 하나: 웹에서 받은 답을 답 파일로 쓰고, 새 질문·판단 결과·진행을 DB에 옮긴다."""
+    from cctv.ask import put_answer
+
+    sid = s["id"]
+    for q in db.unwritten_answers(con, sid):
+        put_answer(Path(q["path"]), q["answer"])
+        db.mark_written(con, q["id"])
+    known = db.question_paths(con, sid)
+    for path, q, answer in search_job.question_files(s):
+        if path not in known:
+            db.add_question(con, sid, path, q)
+            print(f"[검색 {sid}] 질문: {q['text'].splitlines()[0]}", flush=True)
+        if answer is not None and (path not in known or known[path]["answer"] is None):
+            qid = db.question_paths(con, sid)[path]["id"]
+            db.answer_question(con, qid, answer, by="command")  # 명령으로 답했다
+    if st := search_job.read_state(s):
+        starts = {}
+        for key in {v for v in s["videos"]}:
+            v = db.get_video(con, key)
+            starts[key] = datetime.fromisoformat(v["start_at"]) if v and v["start_at"] else None
+        rows = search_job.photo_rows(st, db.photo_scores(con, sid), search_tracks(s), starts)
+        if rows:
+            db.upsert_photos(con, sid, rows)
+    db.update_search(con, sid, **search_job.progress(s))
+
+
 def check_searches(con, procs: dict) -> None:
     for sid, (s, p) in list(procs.items()):
         rc = p.poll()
+        sync_search(con, s)
         if rc is None:
-            db.update_search(con, sid, **search_job.progress(s))
             continue
-        fields = search_job.progress(s) | search_job.outcome(s, rc) | {"finished_at": db.now(), "asking": None}
+        _tracks.pop(sid, None)
+        fields = search_job.outcome(s, rc) | {"finished_at": db.now(), "asking": None}
         db.update_search(con, sid, **fields)
         print(f"[검색 {sid}] {fields['status']} {fields.get('result') or ''}", flush=True)
         del procs[sid]

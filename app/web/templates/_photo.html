@@ -1,0 +1,8 @@
+<figure class="photo {% if ph.p is not none and ph.p >= s.threshold %}photo-hit{% endif %}">
+  <a href="/searches/{{ s.id }}/photos/{{ ph.idx }}" target="_blank"><img src="/searches/{{ s.id }}/photos/{{ ph.idx }}" loading="lazy" alt=""></a>
+  <figcaption>
+    <span class="score">{% if ph.p is none %}판단 실패{% else %}{{ "%.2f" | format(ph.p) }}{% endif %}</span>
+    <span class="hint">{{ ph.label }}{% if ph.dense %} · 다시 봄{% endif %}</span>
+    {% if ph.reason %}<span class="reason">{{ ph.reason }}</span>{% endif %}
+  </figcaption>
+</figure>

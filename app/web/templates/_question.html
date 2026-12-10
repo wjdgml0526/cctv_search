@@ -1,0 +1,33 @@
+<form class="qcard" method="post" action="/searches/{{ s.id }}/questions/{{ card.id }}">
+  <h2>질문에 답해 주세요</h2>
+  <p class="hint">답하기 전까지 검색은 멈춰 기다립니다.</p>
+  {% for line in card.lines %}<p class="qtext">{{ line }}</p>{% endfor %}
+
+  {% if card.camera %}
+  <img class="qzone" src="/zones/{{ card.camera }}/overlay.jpg" alt="{{ card.camera }} 구역">
+  {% endif %}
+  {% if card.photos %}
+  <div class="photos">{% for ph in card.photos %}{% include "_photo.html" %}{% endfor %}</div>
+  {% endif %}
+  {% for scene in card.scenes %}
+  <div class="scene">
+    <span class="hint">장면 {{ loop.index }}</span>
+    <div class="photos">{% for ph in scene %}{% include "_photo.html" %}{% endfor %}</div>
+  </div>
+  {% endfor %}
+
+  {% if card.multi %}
+  <div class="qchecks">
+    {% for o in card.options %}
+    <label class="slot"><input type="checkbox" name="choices" value="{{ loop.index0 }}" {% if card.defaults and loop.index0 in card.defaults %}checked{% endif %}> {{ o }}</label>
+    {% endfor %}
+  </div>
+  <button type="submit">이대로 답하기</button>
+  {% else %}
+  <div class="qbuttons">
+    {% for o in card.options %}
+    <button type="submit" name="choice" value="{{ loop.index0 }}" class="{% if loop.first %}primary{% else %}secondary{% endif %}">{{ o }}</button>
+    {% endfor %}
+  </div>
+  {% endif %}
+</form>

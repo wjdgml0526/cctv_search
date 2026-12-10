@@ -82,7 +82,7 @@ def test_status_stops_polling_when_finished(client):
     with db.opened() as con:
         sid = db.add_search(con, "x", ["000000"], 0, 0.5)
         db.update_search(con, sid, status="done", result="found")
-    r = client.get(f"/searches/{sid}/status")
+    r = client.get(f"/searches/{sid}/live")
     assert "끝남" in r.text and "찾음" in r.text
     assert "hx-trigger" not in r.text
 
@@ -95,9 +95,9 @@ def test_error_hides_raw_result_and_folds_log(client):
     with db.opened() as con:
         sid = db.add_search(con, "x", ["000000"], 0, 0.5)
         db.update_search(con, sid, status="error", result="running", error="종료 코드 1\nTraceback")
-    r = client.get(f"/searches/{sid}/status")
-    assert "멈춤(오류)" in r.text and "running" not in r.text
-    assert r.text.index("<details>") < r.text.index("Traceback")
+    r = client.get(f"/searches/{sid}/live")
+    assert "멈춤(오류)" in r.text and ">running<" not in r.text
+    assert r.text.index("<details>") < r.text.index("종료 코드 1")  # 전체 오류는 접어 둔다
 
 
 def test_new_search_hides_unready_videos(client):
@@ -193,3 +193,68 @@ def test_home_and_menu_go_to_search_list(client):
     page = client.get("/searches")
     assert "아직 검색이 없습니다" in page.text and 'href="/searches/new"' in page.text
     assert "every 3s" not in page.text
+
+
+def _search_with_photos(tmp_path, n=3):
+    with db.opened() as con:
+        sid = db.add_search(con, "고양이", ["000000"], 300, 0.5)
+        db.update_search(con, sid, status="running", judged=n, hits=1, tier=2)
+        rows = []
+        for i in range(n):
+            f = tmp_path / f"p{i}.jpg"
+            f.write_bytes(b"jpg%d" % i)
+            rows.append({"idx": i, "seq": i, "track_id": f"000000-00{i}-1", "photo": str(f), "p": [0.2, 0.9, None][i % 3],
+                         "reason": f"이유 {i}", "answers": [], "label": f"00:00:0{i}–00:00:0{i}", "dense": 0})
+        db.upsert_photos(con, sid, rows)
+    return sid
+
+
+def test_progress_page_shows_photos_in_both_orders(client, tmp_path):
+    sid = _search_with_photos(tmp_path)
+    page = client.get(f"/searches/{sid}").text
+    assert "3 / 300장" in page and "2번째 점수 묶음" in page and 'hx-trigger="every 3s"' in page
+    assert page.index("이유 1") < page.index("이유 0") < page.index("판단 실패")  # 점수순, 실패는 끝
+    recent = client.get(f"/searches/{sid}?order=recent").text
+    assert recent.index("이유 2") < recent.index("이유 1") < recent.index("이유 0")
+    assert client.get(f"/searches/{sid}/photos/1").content == b"jpg1"
+    assert client.get(f"/searches/{sid}/photos/9").status_code == 404
+    assert "새 검색</a>" not in page  # 위 메뉴는 검색·영상만
+
+
+def test_hits_card_answers_once(client, tmp_path):
+    sid = _search_with_photos(tmp_path)
+    with db.opened() as con:
+        db.add_question(con, sid, "outputs/ask/1/q.json", {
+            "text": "후보 1장이 기준값 이상입니다. 결과를 보고 골라 주세요: outputs/rank/x.md",
+            "options": ["찾았다", "없다(다음으로)"], "multi": False, "default": None,
+            "data": {"kind": "hits", "photos": [1]}})
+        qid = db.open_question(con, sid)["id"]
+    page = client.get(f"/searches/{sid}").text
+    assert "<title>(답 필요)" in page and "질문에 답해 주세요" in page and "outputs/rank" not in page
+    card = page[page.index("qcard"):page.index("판단한 사진")]
+    assert "이유 1" in card and "이유 0" not in card and 'value="1"' in card
+    assert 'hx-trigger' not in page  # 고르는 동안 다시 읽지 않는다
+    r = client.post(f"/searches/{sid}/questions/{qid}", data={"choice": "1"}, follow_redirects=False)
+    assert r.status_code == 303
+    with db.opened() as con:
+        q = db.unwritten_answers(con, sid)[0]
+    assert q["answer"] == [1] and q["answered_by"] == "web"
+    r = client.post(f"/searches/{sid}/questions/{qid}", data={"choice": "0"})
+    assert r.status_code == 400 and "이미 답한" in r.text
+
+
+def test_zone_card_is_multi_choice(client, tmp_path):
+    sid = _search_with_photos(tmp_path, 0)
+    with db.opened() as con:
+        db.add_question(con, sid, "outputs/ask/1/z.json", {
+            "text": "[CH02] 어느 구역(또는 겹친 부분)을 볼까요? 요청: 고양이\n확인 이미지: cache/zones_terra/CH02_overlay.jpg",
+            "options": ["통로", "수거장", "통로 ∩ 수거장"], "multi": True, "default": [1],
+            "data": {"kind": "zone", "camera": "CH02"}})
+        qid = db.open_question(con, sid)["id"]
+    page = client.get(f"/searches/{sid}").text
+    assert "/zones/CH02/overlay.jpg" in page and "확인 이미지" not in page
+    assert 'name="choices" value="1" checked' in page and 'name="choices" value="0" >' in page
+    assert client.post(f"/searches/{sid}/questions/{qid}", data={}).status_code == 400
+    client.post(f"/searches/{sid}/questions/{qid}", data={"choices": ["0", "2"]})
+    with db.opened() as con:
+        assert db.unwritten_answers(con, sid)[0]["answer"] == [0, 2]

@@ -1,0 +1,42 @@
+{% set results = {"found": "찾음", "not_found": "못 찾음", "limit": "최대 장수까지 봄"} %}
+<section id="live" class="live"
+  {% if poll %}hx-get="/searches/{{ s.id }}/live?order={{ order }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  <title>{% if card %}(답 필요) {% endif %}{{ s.prompt }} · cctv_search</title>
+
+  <div class="live-head status-{{ kind }}">
+    <div class="live-line">
+      <span class="sst sst-{{ kind }}">{{ state }}</span>
+      <span class="hint">{% for line in video_label %}{{ line }}{% if not loop.last %} · {% endif %}{% endfor %}</span>
+      {% if s.tier %}<span class="hint">{{ s.tier }}번째 점수 묶음을 보는 중</span>{% endif %}
+    </div>
+    <div class="progress-line">
+      {% if pct is not none %}<div class="bar"><div style="width: {{ pct }}%"></div></div>{% endif %}
+      <span>본 사진 {{ s.judged }}{% if s.max_photos %} / {{ s.max_photos }}{% endif %}장 · 기준 이상 {{ s.hits }}장</span>
+    </div>
+    {% if s.status == "queued" %}<p class="hint">작업자가 가져가기를 기다리고 있습니다.</p>{% endif %}
+    {% if kind == "error" %}
+    <div class="srow-why">
+      <span class="swhy">{{ why or "원인을 알 수 없습니다" }}</span>
+      <form method="post" action="/searches/{{ s.id }}/resume?back=/searches/{{ s.id }}"><button type="submit" class="small">이어 하기</button></form>
+    </div>
+    {% if s.error %}<details><summary class="hint">오류 자세히</summary><pre class="error-log">{{ s.error }}</pre></details>{% endif %}
+    {% endif %}
+  </div>
+
+  {% if card %}{% include "_question.html" %}{% endif %}
+
+  <div class="results-head">
+    <h2>판단한 사진 {{ photos | length }}장</h2>
+    <span class="order">
+      <a href="/searches/{{ s.id }}?order=score" {% if order == "score" %}class="on"{% endif %}>점수순</a>
+      <a href="/searches/{{ s.id }}?order=recent" {% if order == "recent" %}class="on"{% endif %}>들어온 순</a>
+    </span>
+  </div>
+  {% if photos %}
+  <div class="photos">
+    {% for ph in photos %}{% include "_photo.html" %}{% endfor %}
+  </div>
+  {% else %}
+  <p class="empty">아직 판단한 사진이 없습니다.</p>
+  {% endif %}
+</section>

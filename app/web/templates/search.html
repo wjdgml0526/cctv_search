@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}{% if card %}(답 필요) {% endif %}{{ s.prompt }} · cctv_search{% endblock %}
+{% block content %}
+<p class="back"><a href="/searches">← 검색 목록</a></p>
+<h1>{{ s.prompt }}</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% include "_search_live.html" %}
+{% endblock %}

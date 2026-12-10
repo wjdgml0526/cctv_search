@@ -210,7 +210,7 @@ class AgentSearch:
         md = self.write(self.st)
         if hits:
             text = f"후보 {len(hits)}장이 기준값 이상입니다. 결과를 보고 골라 주세요: {md}"
-            return self._ask("hits", text, ["찾았다", "없다(다음으로)"])
+            return self._ask("hits", text, ["찾았다", "없다(다음으로)"], {"photos": sorted(hits)})
         return {}
 
     def maybe(self, s: State) -> dict:
@@ -247,7 +247,8 @@ class AgentSearch:
         md = self.write(self.st)
         md = save_scenes(self.st, scenes, md.with_name(md.stem + ".maybe.md"))
         text = f"아직 못 찾았습니다. {MAYBE}점 이상이던 장면이 {len(scenes)}개 있습니다. 보고 골라 주세요: {md}"
-        return self._ask("maybe", text, ["이 중에 있다", "없다(다음으로)", "그만"])
+        groups = [[*sc["photos"], *sc["dense"]] for sc in scenes]
+        return self._ask("maybe", text, ["이 중에 있다", "없다(다음으로)", "그만"], {"scenes": groups})
 
     def report(self, s: State) -> dict:
         """판단 결과를 글로 줄여 새 대화를 시작한다(오래 기다린 뒤에도 이어지게)."""
@@ -270,7 +271,7 @@ class AgentSearch:
 
     def human(self, s: State) -> dict:
         q = s["question"]
-        a = interrupt({k: q[k] for k in ("text", "options", "multi", "default")})
+        a = interrupt(_payload(q))
         kind, first, out = q["kind"], a[0], {"question": None}
         stop = {**out, "status": "stopped"}
         if kind == "think":
@@ -320,8 +321,10 @@ class AgentSearch:
 
     # 도우미
 
-    def _ask(self, kind: str, text: str, options: list[str]) -> dict:
-        return {"question": {"kind": kind, "text": text, "options": options, "multi": False, "default": None}}
+    def _ask(self, kind: str, text: str, options: list[str], data: dict | None = None) -> dict:
+        """data: 화면에 함께 보여 줄 것(사진 번호 등). 터미널에서는 쓰지 않는다."""
+        q = {"kind": kind, "text": text, "options": options, "multi": False, "default": None}
+        return {"question": q | ({"data": data} if data else {})}
 
     def _reply(self, s: State, call_id: str, res: dict) -> dict:
         m = ToolMessage(json.dumps(res, ensure_ascii=False), tool_call_id=call_id)
@@ -552,14 +555,14 @@ class RankSearch(AgentSearch):
     def human(self, s: State) -> dict:
         q = s["question"]
         if q["kind"] == "budget":
-            a = interrupt({k: q[k] for k in ("text", "options", "multi", "default")})
+            a = interrupt(_payload(q))
             if a[0] == 1:  # 이 묶음은 보내지 않고 다음 묶음으로
                 return {"question": None, "queue": []}
             if a[0] == 2:
                 return {"question": None, "status": "stopped"}
             return {"question": None, "budget_until": len(self._sent()) + self._budget(s)}
         if q["kind"] == "zone":  # 선택지에 겹친 쌍이 더 있다
-            a = interrupt({k: q[k] for k in ("text", "options", "multi", "default")})
+            a = interrupt(_payload(q))
             cam = q["camera"]
             return {"question": None, **self._set_zone(s, cam, zones_by_answer(s["zones_raw"][cam], self.finder.zone_files[cam], a))}
         return super().human(s)
@@ -612,6 +615,12 @@ class RankSearch(AgentSearch):
         g.add_conditional_edges("human", self.after_human)
         g.add_edge("finish", END)
         return g.compile(checkpointer=checkpointer)
+
+
+def _payload(q: dict) -> dict:
+    """사람에게 넘기는 질문. data에는 질문 종류와 화면에 보여 줄 것(카메라, 사진 번호)을 담는다."""
+    data = {"kind": q["kind"], **({"camera": q["camera"]} if "camera" in q else {}), **q.get("data", {})}
+    return {**{k: q[k] for k in ("text", "options", "multi", "default")}, "data": data}
 
 
 def new_rank_state(prompt: str, model: str, threshold: float) -> dict:
@@ -686,7 +695,8 @@ def _run(search, db: Path, ask, first: dict) -> dict:
                 app.invoke(None, CONFIG)
             while (snap := app.get_state(CONFIG)).interrupts:
                 q = snap.interrupts[0].value
-                app.invoke(Command(resume=ask(q["text"], q["options"], multi=q["multi"], default=q["default"])), CONFIG)
+                answer = ask(q["text"], q["options"], multi=q["multi"], default=q["default"], data=q.get("data"))
+                app.invoke(Command(resume=answer), CONFIG)
     finally:
         conn.close()
     return search.st

@@ -85,7 +85,7 @@ class Env:
         f = Finder(self.tracks, {"CAM": ZF}, {"v": "CAM"}, self.tmp)
         return AgentSearch(self.chat, self.zone, f, run, writer(self.tracks, self.tmp / "r.json"), self.tmp)
 
-    def ask(self, text, options, multi=False, default=None):
+    def ask(self, text, options, multi=False, default=None, data=None):
         self.asked.append(text)
         return [self.answers.pop(0)]
 

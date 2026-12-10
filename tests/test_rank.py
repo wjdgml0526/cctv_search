@@ -59,7 +59,7 @@ class RankEnv:
                 Path(g).write_bytes(b"%03d" % i)
         self.tmp, self.tracks, self.kw, self.zones, self.zf = tmp, tracks, kw, zones, zf
         self.api, self.llm = FakeLive(scores), PlanLLM(answer or plan_answer())
-        self.answers, self.asked = list(answers), []
+        self.answers, self.asked, self.data = list(answers), [], []
         self.st_path = tmp / "s.state.json"
         self.state = new_rank_state("사람 찾기", "m", 0.5)
 
@@ -69,8 +69,9 @@ class RankEnv:
         f = Finder(self.tracks, zf, cam, self.tmp)
         return RankSearch(self.llm, f, run, writer(self.tracks, self.tmp / "r.json"), self.tmp)
 
-    def ask(self, text, options, multi=False, default=None):
+    def ask(self, text, options, multi=False, default=None, data=None):
         self.asked.append((text, options))
+        self.data.append(data)
         return [self.answers.pop(0)]
 
     def go(self):
@@ -282,3 +283,24 @@ def test_finished_search_is_not_run_again(tmp_path):
     assert e.go()["status"] == "not_found"
     e.restart()
     assert e.go()["status"] == "not_found" and len(e.api.sent) == 1 and e.llm.calls == 1
+
+
+def test_questions_carry_kind_and_photos_for_the_web(tmp_path):
+    a_dir, b_dir, c_dir = (tmp_path / x for x in "abc")
+    for d in (a_dir, b_dir, c_dir):
+        d.mkdir()
+    ts = [_t(a_dir, 1), _t(a_dir, 2, group=2), _t(a_dir, 3, "car", group=2)]
+    e = RankEnv(a_dir, ts, scores={1: 80}, answers=[0], zones=False)
+    st = e.go()
+    hits = [int(i) for i, a in st["answers"].items() if a["p"] >= 0.5]
+    assert e.data == [{"kind": "hits", "photos": hits}]
+    ts = [_t(b_dir, 1), _t(b_dir, 2, "car", group=2)]
+    e = RankEnv(b_dir, ts, scores={0: 45}, answers=[1], zones=False)
+    st = e.go()
+    sc = st["scenes"][0]
+    assert e.data == [{"kind": "maybe", "scenes": [[*sc["photos"], *sc["dense"]]]}]
+    ts = [_t(c_dir, 1, box=FAR), _t(c_dir, 2, box=PATH)]
+    a = plan_answer(zone_main={"weight": 10}, zones={"CAM": {"main": ["입구"], "path": [], "confident": False}})
+    e = RankEnv(c_dir, ts, answer=a, answers=[1])
+    e.go()
+    assert e.data[0] == {"kind": "zone", "camera": "CAM"}

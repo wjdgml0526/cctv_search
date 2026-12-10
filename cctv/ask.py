@@ -47,14 +47,17 @@ def read_answer(q: dict, read=input) -> list[int]:
         print("번호를 다시 입력해 주세요.", flush=True)
 
 
-def ask(text: str, options: list[str], multi: bool = False, default: list[int] | None = None, poll_s: float = 5.0) -> list[int]:
-    """고른 번호들(0부터)."""
+def ask(
+    text: str, options: list[str], multi: bool = False, default: list[int] | None = None,
+    poll_s: float = 5.0, data: dict | None = None,
+) -> list[int]:
+    """고른 번호들(0부터). data: 웹 화면에 보여 줄 것(질문 종류, 사진 번호). 질문 파일에만 담는다."""
     q = {"text": text, "options": options, "multi": multi, "default": default}
     if sys.stdin is not None and sys.stdin.isatty():
         return read_answer(q)
     ASK_DIR.mkdir(parents=True, exist_ok=True)
     path = ASK_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.json"
-    path.write_text(json.dumps(q, ensure_ascii=False, indent=1))
+    path.write_text(json.dumps(q | ({"data": data} if data else {}), ensure_ascii=False, indent=1))
     print(f"답을 기다린다: uv run python -m scripts.answer ({path})\n{show(q)}", flush=True)
     answer = path.with_suffix(".answer.json")
     while not answer.exists():

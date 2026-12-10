@@ -1,4 +1,4 @@
-"""검색 목록(화면 1), 새 검색(화면 2), 시작한 검색의 상태."""
+"""검색 목록(화면 1), 새 검색(화면 2), 검색 진행(화면 3: 진행, 질문 카드, 판단 결과)."""
 
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app import db
@@ -166,24 +166,85 @@ def _search_or_404(con, search_id: int) -> dict:
     return s
 
 
+def question_card(con, s: dict) -> dict | None:
+    """답을 기다리는 질문을 카드로 보여 줄 모양으로. 질문 글 속 파일 경로는 화면에서 쓸모가 없어 뺀다."""
+    q = db.open_question(con, s["id"])
+    if q is None:
+        return None
+    data, kind = q["data"] or {}, q["kind"]
+    lines = [x for x in q["text"].splitlines() if not x.startswith("확인 이미지:")]
+    card = q | {"lines": lines, "photos": [], "scenes": [], "camera": data.get("camera")}
+    if kind == "hits":
+        got = db.photos_by_idx(con, s["id"], data.get("photos", []))
+        card["photos"] = sorted(got.values(), key=lambda x: -(x["p"] or 0))
+        card["lines"] = [f"점수 기준({s['threshold']}) 이상인 사진이 {len(data.get('photos', []))}장 나왔습니다. 이 중에 찾는 장면이 있나요?"]
+    elif kind == "maybe":
+        groups = data.get("scenes", [])
+        got = db.photos_by_idx(con, s["id"], [i for g in groups for i in g])
+        # 장면마다 점수 높은 사진 4장
+        card["scenes"] = [sorted((got[i] for i in g if i in got), key=lambda x: -(x["p"] or 0))[:4] for g in groups]
+        card["lines"] = [f"아직 못 찾았습니다. 애매했던 장면 {len(groups)}개를 촘촘히 다시 봤습니다. 이 중에 찾는 장면이 있나요?"]
+    return card
+
+
+def _live_context(con, s: dict, order: str) -> dict:
+    state, kind = search_state(s)
+    card = question_card(con, s) if s["status"] == "running" else None
+    if card:
+        state, kind = "답 필요", "ask"
+    return {
+        "s": s, "state": state, "kind": kind, "card": card, "order": order,
+        "photos": db.list_photos(con, s["id"], order), "why": error_line(s["error"]) if kind == "error" else "",
+        "video_label": videos_label(s["videos"], {v["key"]: v for v in db.list_videos(con)}),
+        "pct": min(100, round(s["judged"] * 100 / s["max_photos"])) if s["max_photos"] else None,
+        # 질문 카드가 떠 있으면 다시 읽지 않는다(고르는 중인 체크박스가 지워지지 않게)
+        "poll": s["status"] in ("queued", "running") and not card,
+    }
+
+
 @router.get("/searches/{search_id}", response_class=HTMLResponse)
-def show_search(request: Request, search_id: int):
+def show_search(request: Request, search_id: int, order: str = "score"):
+    with db.opened() as con:
+        ctx = _live_context(con, _search_or_404(con, search_id), order)
+    return templates.TemplateResponse(request, "search.html", ctx)
+
+
+@router.get("/searches/{search_id}/live", response_class=HTMLResponse)
+def search_live(request: Request, search_id: int, order: str = "score"):
+    """도는 동안 몇 초마다 다시 읽는 진행·질문·결과."""
+    with db.opened() as con:
+        ctx = _live_context(con, _search_or_404(con, search_id), order)
+    return templates.TemplateResponse(request, "_search_live.html", ctx)
+
+
+@router.post("/searches/{search_id}/questions/{question_id}")
+def answer(
+    request: Request, search_id: int, question_id: int,
+    choice: Annotated[int | None, Form()] = None,
+    choices: Annotated[list[int], Form()] = [],  # noqa: B006 - FastAPI가 요청마다 새로 만든다
+):
     with db.opened() as con:
         s = _search_or_404(con, search_id)
-    return templates.TemplateResponse(request, "search_started.html", {"s": s})
+        why = db.answer_question(con, question_id, [choice] if choice is not None else choices)
+        if why:
+            ctx = _live_context(con, s, "score") | {"error": why}
+            return templates.TemplateResponse(request, "search.html", ctx, status_code=400)
+    return RedirectResponse(f"/searches/{search_id}", status_code=303)
 
 
 @router.post("/searches/{search_id}/resume")
-def resume(search_id: int):
+def resume(search_id: int, back: str = "/searches"):
     with db.opened() as con:
         _search_or_404(con, search_id)
         db.resume_search(con, search_id)  # 이미 다시 줄 섰으면 아무것도 안 한다
-    return RedirectResponse("/searches", status_code=303)
+    return RedirectResponse(back if back.startswith("/searches") else "/searches", status_code=303)
 
 
-@router.get("/searches/{search_id}/status", response_class=HTMLResponse)
-def search_status(request: Request, search_id: int):
-    """시작됨 화면이 몇 초마다 다시 읽는 상태 칸."""
+@router.get("/searches/{search_id}/photos/{idx}")
+def photo(search_id: int, idx: int):
+    """판단한 사진. 경로는 작업자가 search_photos 표에 적은 것만 보낸다."""
     with db.opened() as con:
-        s = _search_or_404(con, search_id)
-    return templates.TemplateResponse(request, "_search_status.html", {"s": s})
+        got = db.photos_by_idx(con, search_id, [idx]).get(idx)
+    if not got or not Path(got["photo"]).is_file():
+        raise HTTPException(404, "사진이 없습니다")
+    return FileResponse(got["photo"], media_type="image/jpeg")
