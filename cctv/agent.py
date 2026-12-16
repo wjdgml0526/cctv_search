@@ -496,7 +496,11 @@ class AgentSearch:
 
 
 class RankSearch(AgentSearch):
-    """정렬 검색(--rank, cctv/rank.py): terra가 한 번 조건·가중치·구역을 답하고, 점수 높은 묶음부터 판단한다.
+    """정렬 검색(--rank, cctv/rank.py): terra가 한 번 조건·가중치·구역을 답하고, 묶음 순서대로 판단한다.
+
+    clip(cctv/clip_rank.ClipRanker)을 주면 트랙·화면 전체·차분 CLIP 점수 줄과 기존 조건 점수 줄을
+    번갈아 5장씩 본 순서를 30장씩 자른 것이 묶음이다. 색인이 없거나 예전 검색(답에 순서가 없음)을
+    이어 할 때는 기존 조건 점수가 같은 사진끼리 묶는다.
 
     판단 단계(gate → send → wait → review → maybe → show)는 에이전트 검색과 같다. 에이전트의 judge 호출
     자리에 점수 묶음이 들어가서, 30장 나누기·다시 보기·이어 하기 기록이 묶음마다 따로 남는다.
@@ -506,9 +510,10 @@ class RankSearch(AgentSearch):
 
     SKIP = "이 묶음은 건너뛰기"
 
-    def __init__(self, llm, finder: Finder, run: BatchRun, write, zones_dir: Path):
+    def __init__(self, llm, finder: Finder, run: BatchRun, write, zones_dir: Path, clip=None):
         super().__init__(None, llm, finder, run, write, zones_dir)
         self._tiers = None
+        self.clip = clip
 
     def plan(self, s: State) -> dict:
         """terra 한 번(글만). 이어 할 때는 저장한 답을 쓴다."""
@@ -546,9 +551,10 @@ class RankSearch(AgentSearch):
             score, photos = ts[k]
             queue = [[p[0], self.finder.grid(p)] for p in photos if self.finder.grid(p) not in sent]
             if queue:
-                why = f"(점수 {score}점 묶음, {k + 1}/{len(ts)}번째)"
+                label = f"점수 {score}점" if isinstance(score, int) else f"보는 순서 {score}"
+                why = f"({label} 묶음, {k + 1}/{len(ts)}번째)"
                 call = {"id": f"t{k}", "name": "judge", "args": {"reason": why}}
-                self.run.log(f"{k + 1}번째 묶음: {score}점, {len(queue)}장")
+                self.run.log(f"{k + 1}번째 묶음: {label}, {len(queue)}장")
                 return {"tier": k, "queue": queue, "part": 0, "sent": 0, "denied": 0, "call": call}
         return {"status": "not_found"}
 
@@ -581,13 +587,21 @@ class RankSearch(AgentSearch):
             return "maybe" if s.get("sent") else "report"
         return "gate"
 
-    def tier_summary(self, s: State) -> list[tuple[int, int]]:
-        """[(점수, 장수)]. 보여 주기용."""
+    def tier_summary(self, s: State) -> list[tuple[int | str, int]]:
+        """[(점수 또는 보는 순서 안 자리, 장수)]. 보여 주기용."""
         return [(score, len(ps)) for score, ps in self._tier_list(s)]
 
     def _tier_list(self, s: State) -> list:
         if self._tiers is None:
-            self._tiers = tiers(self.finder, scores(self.finder, self.st["plan"], s["zones"]))
+            plan = self.st["plan"]
+            rank = scores(self.finder, plan, s["zones"])
+            got = None
+            if self.clip is not None and plan.get("order"):
+                phrase = plan.get("phrase") or s["prompt"]
+                got = self.clip.blocks(self.finder, {**plan, "phrase": phrase}, rank)
+                if got is not None:
+                    self.run.log(f"보는 순서 {'→'.join(plan['order'])}, 5장씩 번갈아, 문구 \"{phrase}\"")
+            self._tiers = got if got is not None else tiers(self.finder, rank)
         return self._tiers
 
     def _zone_next(self, s: State) -> str | None:

@@ -212,7 +212,7 @@ def _search_with_photos(tmp_path, n=3):
 def test_progress_page_shows_photos_in_both_orders(client, tmp_path):
     sid = _search_with_photos(tmp_path)
     page = client.get(f"/searches/{sid}").text
-    assert "3 / 300장" in page and "2번째 점수 묶음" in page and 'hx-trigger="every 3s"' in page
+    assert "3 / 300장" in page and "2번째 묶음" in page and 'hx-trigger="every 3s"' in page
     assert page.index("이유 1") < page.index("이유 0") < page.index("판단 실패")  # 점수순, 실패는 끝
     recent = client.get(f"/searches/{sid}?order=recent").text
     assert recent.index("이유 2") < recent.index("이유 1") < recent.index("이유 0")

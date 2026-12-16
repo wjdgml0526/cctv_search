@@ -12,6 +12,7 @@ from cctv.zones import track_cells, zone_pairs, zone_question
 ZONE_WEIGHTS = ("zone_main", "zone_path", "zone_overlap")
 MAX_WEIGHT = 10  # 0~5로는 장소 하나가 다른 조건의 합을 넘을 수 없어 넓혔다
 FLAGS = ("motion", "light", "static")  # 원하는 값이 true/false인 조건
+LATER_LINES = ("W", "M", "R")  # terra가 순서를 정하는 줄(cctv/clip_rank.py). T는 늘 첫 줄이다
 
 RANK_SYSTEM = (
     "You plan a search of fixed CCTV footage. Each candidate is one tracked object with facts from "
@@ -41,6 +42,16 @@ RANK_SYSTEM = (
     "border of two zones (for example the path next to a place); otherwise leave it empty and give "
     "zone_overlap weight 0. confident: false if you are not sure which zones the place "
     "in the request means, or if no zone fits it. "
+    "Photos are not only ordered by this score (list R). Three more lists of the same photos are sorted by "
+    "the similarity between your phrase and images of the photo's time span:\n"
+    "- T (tracked object): a crop of the tracked object itself (a person, vehicle or other object the detector "
+    "found). Things the object holds or wears are large in the crop. T is always shown first.\n"
+    "- W (whole frame): the whole camera frame at that time. Every object seen at the same moment gets the same W score.\n"
+    "- M (motion): crops of regions where the background difference saw movement, including things the detector "
+    "does not know or missed (animals, small objects). Changes of light are not included.\n"
+    "The lists are shown in turns, the same number of photos from each, skipping photos already seen. "
+    "order: W, M and R from the most to the least likely to rank the requested scene high. "
+    "phrase: a short English caption of what would be visible in the photo, for the similarity search. "
     "subject: what is searched for, a short Korean noun. attributes: the conditions in the request "
     "about the subject, short Korean phrases keeping the request's own words; leave out places. "
     "reason: one sentence in Korean."
@@ -73,7 +84,9 @@ def rank_schema(zone_files: dict) -> dict:
             pair = {"type": "array", "items": {"type": "string", "enum": pairs} if pairs else {"type": "string"}}
             cams[cam] = _obj({"main": names, "path": names, "overlap": pair, "confident": {"type": "boolean"}})
         props["zones"] = _obj(cams)
-    props |= {"subject": {"type": "string"}, "attributes": {"type": "array", "items": {"type": "string"}},
+    props |= {"order": {"type": "array", "items": {"type": "string", "enum": list(LATER_LINES)}},
+              "phrase": {"type": "string"},
+              "subject": {"type": "string"}, "attributes": {"type": "array", "items": {"type": "string"}},
               "reason": {"type": "string"}}
     return _obj(props)
 
@@ -131,6 +144,10 @@ def read_plan(a: dict, zone_files: dict) -> dict:
                       "all": every, "reason": reason, "unsure": every or not c.get("confident", True)}
     plan["zones"] = zones
     plan["subject"] = str(a.get("subject", "")).strip()
+    # 보는 순서: T가 늘 처음, 그다음 terra가 고른 순서. 빠뜨린 줄은 뒤에 붙인다
+    picked = [x for x in dict.fromkeys(a.get("order") or []) if x in LATER_LINES]
+    plan["order"] = ["T", *picked, *(x for x in LATER_LINES if x not in picked)]
+    plan["phrase"] = str(a.get("phrase", "")).strip()
     plan["attributes"] = [x for x in dict.fromkeys(str(x).strip() for x in a.get("attributes") or []) if x]
     plan["reason"] = reason
     return plan

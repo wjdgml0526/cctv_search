@@ -114,7 +114,11 @@ def run_rank_search(state_path: Path, tracks, md_top: int) -> None:
         camera_of, zone_files = load_zone_maps(zones_dir, {video_of(t.id) for t in tracks})
     finder = Finder(tracks, zone_files, camera_of, sheets=True)
     run = LiveRun(OpenAI(), state, state_path, ask, limit=state["limit"], prepare=finder.prepare)
-    search_ = RankSearch(LLM(OPENAI, state["model"]), finder, run, writer(tracks, out, md_top), zones_dir)
+    from cctv.clip_rank import ClipRanker
+
+    search_ = RankSearch(
+        LLM(OPENAI, state["model"]), finder, run, writer(tracks, out, md_top), zones_dir, clip=ClipRanker(),
+    )
     st = run_rank(search_, Path(base + ".sqlite"), ask)
     p, b = st["usage"]["plan"], st["usage"][run.usage_key]
     print(f"[{st['prompt']}] 끝: {st['status']}, {len(st['answers'])}장 판단, 조건 받기 {p['calls']}회 "
