@@ -33,7 +33,7 @@ from pathlib import Path
 DB_PATH = Path(os.environ.get("CCTV_DB", "data/app.sqlite"))
 
 # 전처리 단계(scripts.prep_run의 단계 이름). 구역까지 끝나야 전처리가 끝난 것이다
-PREP_STAGES = ("motion", "sweep", "candidates", "track", "zones")
+PREP_STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones")
 # 영상 파일로 보는 확장자(서버 폴더 훑기, 업로드)
 VIDEO_EXT = (".avi", ".mp4", ".mkv", ".mov")
 # 브라우저로 올린 영상을 두는 폴더. 서버 폴더 훑기가 보는 폴더 안이다.
@@ -540,18 +540,25 @@ def prep_jobs_by_video(con: sqlite3.Connection) -> dict[str, dict[str, dict]]:
 
 
 def ensure_prep_jobs(con: sqlite3.Connection) -> list[str]:
-    """전처리가 안 끝났는데 줄 선 단계가 하나도 없는 영상에 단계를 모두 세운다. 세운 영상 key들.
+    """전처리가 안 끝난 영상에 줄 서 있지 않은 단계를 세운다. 세운 영상 key들.
 
-    예: 트랙은 있는데 그 카메라의 구역 파일이 없는 영상. 이미 만든 단계는 prep_run이 건너뛴다.
+    예: 트랙은 있는데 그 카메라의 구역 파일이 없는 영상, 단계가 새로 생겨(clip) 그 결과만 없는 영상.
+    이미 만든 단계는 prep_run이 건너뛴다.
     """
-    keys = [r["key"] for r in con.execute(
-        "SELECT key FROM videos WHERE ready = 0 AND key NOT IN (SELECT video_key FROM prep_jobs)"
-    )]
+    have: dict[str, set[str]] = {}
+    for r in con.execute("SELECT video_key, stage FROM prep_jobs"):
+        have.setdefault(r["video_key"], set()).add(r["stage"])
+    new = [
+        (r["key"], i, stage, now())
+        for r in con.execute("SELECT key FROM videos WHERE ready = 0")
+        for i, stage in enumerate(PREP_STAGES)
+        if stage not in have.get(r["key"], set())
+    ]
     con.executemany(
         "INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES (?, ?, ?, 'queued', ?)",
-        [(k, i, stage, now()) for k in keys for i, stage in enumerate(PREP_STAGES)],
+        new,
     )
-    return keys
+    return sorted({k for k, *_ in new})
 
 
 def retry_video(con: sqlite3.Connection, key: str) -> int:

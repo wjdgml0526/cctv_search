@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from test_app_worker import make_clip
 
 from app import db
 from app.web.main import app
@@ -65,9 +66,11 @@ class Proc:
 
 def setup_camera(tmp_path, zdir, ready_tracks=True):
     con = db.connect(tmp_path / "app.sqlite")
-    tracks = tmp_path / "tracks.json"
+    tracks = tmp_path / "cache" / "candidates" / "000000" / "tracks.json"
     if ready_tracks:
+        tracks.parent.mkdir(parents=True, exist_ok=True)
         tracks.write_text("{}")
+        make_clip(tracks)
     db.upsert_videos(con, [{"key": "000000", "camera": "CH02", "source": "/v/000000/CH02.avi", "start_at": None,
                             "duration_s": None, "tracks_file": str(tracks), "ready": 0}])
     return con

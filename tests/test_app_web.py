@@ -119,7 +119,7 @@ def test_videos_page_registers_and_polls(client):
     assert r.status_code == 303
     page = client.get("/videos")
     assert "모두 넣었습니다" in page.text
-    assert page.text.count("기다림") == 5 and 'hx-trigger="every 3s"' in page.text
+    assert page.text.count("기다림") == len(db.PREP_STAGES) and 'hx-trigger="every 3s"' in page.text
 
 
 def test_videos_page_rejects_empty_pick(client):

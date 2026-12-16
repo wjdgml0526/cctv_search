@@ -16,6 +16,7 @@ dependencies = [
     "openai>=3.55.0",
     "opencv-python>=5.1.0.95",
     "python-multipart>=0.0.34",
+    "transformers>=5.27.1",
     "ultralytics>=8.4.215",
     "uvicorn>=0.56.0",
 ]

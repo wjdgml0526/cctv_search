@@ -131,6 +131,21 @@ def test_ensure_prep_jobs_for_unready_video_without_jobs(con):
     assert db.ensure_prep_jobs(con) == []
 
 
+def test_ensure_prep_jobs_adds_new_stage_to_old_video(con):
+    """단계가 새로 생기면(clip) 예전에 다 끝난 영상에도 그 단계만 세운다."""
+    db.upsert_videos(con, [video("old") | {"ready": 0}])
+    old = [s for s in db.PREP_STAGES if s != "clip"]
+    con.executemany(
+        "INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES ('old', ?, ?, 'done', '')",
+        list(enumerate(old)),
+    )
+    assert db.ensure_prep_jobs(con) == ["old"]
+    jobs = db.prep_jobs_by_video(con)["old"]
+    assert jobs["clip"]["status"] == "queued"
+    assert db.claim_prep_job(con)["stage"] == "clip"
+    assert db.ensure_prep_jobs(con) == []
+
+
 def test_has_pending_skips_stages_stuck_behind_error(con):
     assert not db.has_pending(con)
     sid = db.add_search(con, "x", ["000000"], 0, 0.5)

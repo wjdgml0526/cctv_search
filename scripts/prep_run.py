@@ -9,6 +9,7 @@
 - sweep: 영상 전체 YOLO 검출(추적 없음), 정지 표시 → cache/sweep/<영상>.json
 - candidates: 둘을 합쳐 후보 묶음 ①②③ → cache/candidates/<영상>/candidates.json
 - track: 후보 시간창에서만 추적하고 시간창 격자를 만든다 → cache/candidates/<영상>/tracks.json
+- clip: 2fps 표본마다 화면 전체·트랙 사진·차분 사진을 SigLIP 2로 임베딩한다(GPU) → cache/clip/<영상>/
 - zones: 카메라마다 화면을 구역으로 나눈다(vLLM 필요, YOLO 안 씀) → cache/zones/<카메라>.json
   영상들을 카메라별로 묶어 처리한다. --grid 12x8, --out 다른폴더 로 칸 수를 바꿔 비교할 수 있다.
   --model gpt-6.1-terra 처럼 주면 OpenAI API를 쓴다(uv run --env-file .env ...).
@@ -22,7 +23,7 @@ from pathlib import Path
 
 from cctv.video import camera_key, video_key
 
-STAGES = ("motion", "sweep", "candidates", "track", "zones")
+STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones")
 
 
 def run_motion(video: Path, force: bool) -> str:
@@ -108,6 +109,42 @@ def run_track(video: Path, force: bool) -> str:
     )
 
 
+_encoder = None  # 여러 영상을 돌 때 모델을 한 번만 올린다
+
+
+def run_clip(video: Path, force: bool) -> str:
+    from cctv.clip_index import (
+        KINDS,
+        ClipParams,
+        CropPlan,
+        SiglipEncoder,
+        build_index,
+        index_ok,
+        sample_frames,
+        save_index,
+    )
+    from cctv.motion import load_motion
+    from cctv.track import load_tracks
+
+    global _encoder
+    key = video_key(video)
+    out = Path("cache/clip") / key
+    params = ClipParams()
+    if index_ok(out, params) and not force:
+        return "있음"
+    plan = CropPlan.build(
+        key,
+        load_tracks(Path("cache/candidates") / key / "tracks.json"),
+        load_motion(Path("cache/motion") / f"{key}.json"),
+        params,
+    )
+    _encoder = _encoder or SiglipEncoder(params.model)
+    rows, emb = build_index(sample_frames(video, params.sample_ms), plan, _encoder.images, params)
+    save_index(out, rows, emb, params, str(video))
+    by = {k: sum(r[1] == k for r in rows) for k in KINDS}
+    return "사진 " + ", ".join(f"{k} {v}" for k, v in by.items())
+
+
 def run_zones(camera: str, videos: list[Path], force: bool, out_dir: Path, grid: str, llm) -> str:
     from cctv.zones import ZoneParams, build_zones
 
@@ -145,7 +182,13 @@ def main() -> None:
             print(f"[zones] {cam}: {msg} ({time.perf_counter() - t0:.0f}초)", flush=True)
         return
 
-    run = {"motion": run_motion, "sweep": run_sweep, "candidates": run_candidates, "track": run_track}[args.stage]
+    run = {
+        "motion": run_motion,
+        "sweep": run_sweep,
+        "candidates": run_candidates,
+        "track": run_track,
+        "clip": run_clip,
+    }[args.stage]
     for v in videos:
         t0 = time.perf_counter()
         msg = run(v, args.force)

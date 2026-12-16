@@ -1,6 +1,7 @@
 """cache/와 서버 폴더를 훑어 videos·sources 표에 쓸 내용을 만든다.
 
-- scan: 트랙까지 만든 영상(cache/candidates/<영상>/tracks.json). 그 카메라의 구역 파일까지 있으면 ready.
+- scan: 트랙까지 만든 영상(cache/candidates/<영상>/tracks.json). 임베딩 색인(cache/clip/<영상>)과
+  그 카메라의 구역 파일까지 있으면 ready.
   원본 경로는 cache/motion/<영상>.json의 source에서 읽고, 카메라·시작 시각은 원본에서 구한다.
 - scan_sources: 서버 폴더(CCTV_VIDEO_ROOTS)의 영상 파일. 영상 관리의 "서버 폴더에서 고르기" 목록이 된다.
 - remove_files: 지우기를 누른 영상의 전처리 결과(와 브라우저로 올린 원본)를 지운다.
@@ -18,9 +19,16 @@ from cctv.video import camera_key, start_time_or_none, video_key
 ROOTS = [Path(p) for p in os.environ.get("CCTV_VIDEO_ROOTS", "/hdd/data/cctv_data:/hdd/data/meva/videos").split(":") if p]
 
 
+def clip_dir(tracks_file: Path) -> Path:
+    """cache/candidates/<영상>/tracks.json → cache/clip/<영상>."""
+    return tracks_file.parents[2] / "clip" / tracks_file.parent.name
+
+
 def is_ready(tracks_file: Path, camera: str, zones_dir: Path) -> bool:
-    """전처리가 끝났다 = 트랙과 그 카메라의 구역이 모두 있다."""
-    return tracks_file.exists() and (zones_dir / f"{camera}.json").exists()
+    """전처리가 끝났다 = 트랙, 임베딩 색인, 그 카메라의 구역이 모두 있다."""
+    from cctv.clip_index import index_ok
+
+    return tracks_file.exists() and index_ok(clip_dir(tracks_file)) and (zones_dir / f"{camera}.json").exists()
 
 
 def scan(cache: Path = Path("cache"), zones_dir: Path = Path("cache/zones_terra")) -> tuple[list[dict], list[str]]:
@@ -78,6 +86,7 @@ def cache_paths(key: str, cache: Path = Path("cache")) -> list[Path]:
         cache / "motion" / f"{key}.json",
         cache / "sweep" / f"{key}.json",
         cache / "candidates" / key,
+        cache / "clip" / key,
         cache / "tracks" / f"{key}.json",  # 아래 셋은 예전 배치 검색이 만든 것
         cache / "grids" / key,
         cache / "grids_action" / key,

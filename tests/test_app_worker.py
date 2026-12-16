@@ -16,6 +16,18 @@ def write(path: Path, data) -> None:
     path.write_text(json.dumps(data))
 
 
+def make_clip(tracks_file: Path) -> None:
+    """tracks_file(cache/candidates/<영상>/tracks.json) 옆 cache/clip/<영상>에 빈 임베딩 색인을 만든다."""
+    import numpy as np
+
+    from app.worker.videos import clip_dir
+    from cctv.clip_index import MODEL
+
+    d = clip_dir(tracks_file)
+    write(d / "index.json", {"source": "", "params": {"model": MODEL}, "rows": []})
+    np.save(d / "embeddings.npy", np.zeros((0, 4), np.float16))
+
+
 def test_scan_reads_recorder_and_meva_videos(tmp_path):
     rec = tmp_path / "hdd" / "000000" / "CH02.avi"
     rec.parent.mkdir(parents=True)
@@ -109,14 +121,29 @@ def test_launch_prepares_once(tmp_path, monkeypatch):
     assert calls == [sid]
 
 
-def test_scan_ready_needs_camera_zones(tmp_path):
+def test_scan_ready_needs_clip_index_and_camera_zones(tmp_path):
     cache, zones = tmp_path / "cache", tmp_path / "zones"
-    for key in ("a", "b"):
+    for key in ("a", "b", "c"):
         write(cache / "candidates" / key / "tracks.json", {"tracks": []})
         write(cache / "motion" / f"{key}.json", {"source": str(tmp_path / f"{key}.avi")})
-    write(zones / "a.json", {})  # 시작 시각·smi가 없는 파일은 카메라 이름이 영상 이름과 같다
+    for key in ("a", "b"):
+        make_clip(cache / "candidates" / key / "tracks.json")
+    for key in ("a", "c"):
+        write(zones / f"{key}.json", {})  # 시작 시각·smi가 없는 파일은 카메라 이름이 영상 이름과 같다
     videos, _ = scan(cache, zones)
-    assert {v["key"]: v["ready"] for v in videos} == {"a": 1, "b": 0}
+    assert {v["key"]: v["ready"] for v in videos} == {"a": 1, "b": 0, "c": 0}
+
+
+def test_clip_index_from_other_model_is_not_ready(tmp_path):
+    from app.worker.videos import clip_dir, is_ready
+
+    tracks, zones = tmp_path / "cache" / "candidates" / "a" / "tracks.json", tmp_path / "zones"
+    write(tracks, {"tracks": []})
+    write(zones / "a.json", {})
+    make_clip(tracks)
+    assert is_ready(tracks, "a", zones)
+    write(clip_dir(tracks) / "index.json", {"params": {"model": "다른 모델"}, "rows": []})
+    assert not is_ready(tracks, "a", zones)  # 모델을 바꾸면 다시 만든다
 
 
 def test_scan_sources_skips_mac_files_and_marks_same_names(tmp_path):
@@ -155,7 +182,7 @@ def test_check_prep_runs_stages_in_order_and_marks_ready(tmp_path, monkeypatch):
     from app.worker import prep_job
 
     con = db.connect(tmp_path / "app.sqlite")
-    tracks, zones = tmp_path / "tracks.json", tmp_path / "zones"
+    tracks, zones = tmp_path / "cache" / "candidates" / "clip" / "tracks.json", tmp_path / "zones"
     db.set_sources(con, [{"path": "/v/clip.mp4", "key": "clip", "camera": "clip", "start_at": None, "size_bytes": 1}])
     db.register_videos(con, ["/v/clip.mp4"])
     con.execute("UPDATE videos SET tracks_file = ?", (str(tracks),))
@@ -164,12 +191,13 @@ def test_check_prep_runs_stages_in_order_and_marks_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(prep_job, "start", lambda job, video: (ran.append(job["stage"]) or Done(0), "x.log"))
 
     running: dict = {}
-    for _ in range(5):
+    for _ in range(6):
         worker.check_prep(con, running)  # 끝난 단계를 적고 다음 단계를 띄운다
-    assert ran == ["motion", "sweep", "candidates", "track", "zones"]
+    assert ran == ["motion", "sweep", "candidates", "track", "clip", "zones"]
     assert not db.get_video(con, "clip")["ready"]  # 구역 단계가 아직 도는 중
 
-    tracks.write_text("{}")
+    write(tracks, {})
+    make_clip(tracks)
     write(zones / "clip.json", {})
     worker.check_prep(con, running)
     assert db.get_video(con, "clip")["ready"] == 1
@@ -199,14 +227,15 @@ def test_zones_skipped_when_camera_has_zones(tmp_path, monkeypatch):
     from app.worker import prep_job
 
     con = db.connect(tmp_path / "app.sqlite")
-    tracks, zones = tmp_path / "tracks.json", tmp_path / "zones"
-    tracks.write_text("{}")
+    tracks, zones = tmp_path / "cache" / "candidates" / "u" / "tracks.json", tmp_path / "zones"
+    write(tracks, {})
+    make_clip(tracks)
     write(zones / "CH02.json", {})
     monkeypatch.setattr(search_job, "ZONES_DIR", str(zones))
     db.set_sources(con, [{"path": "/v/u/CH02.avi", "key": "u", "camera": "CH02", "start_at": None, "size_bytes": 1}])
     db.register_videos(con, ["/v/u/CH02.avi"])
     con.execute("UPDATE videos SET tracks_file = ?", (str(tracks),))
-    for j in list(db.prep_jobs_by_video(con)["u"].values())[:4]:
+    for j in list(db.prep_jobs_by_video(con)["u"].values())[:5]:
         db.update_prep_job(con, j["id"], status="done")
     monkeypatch.setattr(prep_job, "start", lambda job, video: pytest.fail("구역이 있으면 띄우지 않는다"))
     worker.check_prep(con, {})
