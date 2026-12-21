@@ -12,6 +12,7 @@ wheels/
 # 데이터·결과물: 사람 얼굴이 나온다
 cache/
 outputs/
+app/web/static/theft_review/
 *.avi
 *.smi
 *.mp4
