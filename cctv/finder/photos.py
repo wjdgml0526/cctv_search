@@ -37,6 +37,9 @@ FONT, FONT_SCALE = cv2.FONT_HERSHEY_SIMPLEX, 0.35
 LABEL_W = cv2.getTextSize("00:00:00.0", FONT, FONT_SCALE, 1)[0][0] + 4  # 칸이 이보다 좁으면 시각이 잘린다
 MIN_STEP_MS = 50.0
 BOX_GAP_MS = 1000.0  # 트랙 박스를 이보다 먼 시각에는 쓰지 않는다
+SEEK_MIN_MS = 10_000.0  # 다음 시각이 이보다 멀면 건너뛴다
+SEEK_BACK_MS = 3000.0  # 건너뛸 때 목표보다 이만큼 앞에 내린다
+FRAME_TOL_MS = 1.0  # 이만큼 앞의 프레임은 그 시각 프레임으로 친다
 
 
 @dataclass(frozen=True)
@@ -269,8 +272,23 @@ def probe(source: Path) -> tuple[tuple[int, int], float | None]:
         cap.release()
 
 
+def _seek(cap: cv2.VideoCapture, target_ms: float) -> None:
+    """target_ms보다 SEEK_BACK_MS 앞으로 건너뛴다. 건너뛴 곳이 target을 넘으면 더 앞으로, 그래도 넘으면 처음으로.
+    건너뛴 뒤에는 순서대로 읽으며 POS_MSEC로 시각을 맞추므로, 키프레임에 떨어져도 고르는 프레임은 같다."""
+    back = SEEK_BACK_MS
+    for _ in range(3):
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, target_ms - back))
+        if not cap.grab():
+            break
+        if cap.get(cv2.CAP_PROP_POS_MSEC) <= target_ms - FRAME_TOL_MS:
+            return  # 방금 읽은 한 장은 목표보다 앞이라 버려도 된다
+        back *= 4
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+
 def read_frames(source: Path, ms_list: list[float]) -> dict[float, np.ndarray]:
-    """각 시각 이후 첫 프레임. 영상 끝을 넘은 시각이 있으면 오류(plan에 duration_ms를 주면 생기지 않는다)."""
+    """각 시각 이후 첫 프레임. 영상 끝을 넘은 시각이 있으면 오류(plan에 duration_ms를 주면 생기지 않는다).
+    다음 시각이 SEEK_MIN_MS보다 멀면 그 근처로 건너뛴다(1시간 영상 끝까지 처음부터 읽으면 40초 걸렸다)."""
     want = sorted(set(ms_list))
     out: dict[float, np.ndarray] = {}
     cap = cv2.VideoCapture(str(source))
@@ -278,15 +296,21 @@ def read_frames(source: Path, ms_list: list[float]) -> dict[float, np.ndarray]:
         raise OSError(f"영상을 열 수 없다: {source}")
     i = 0
     ms = 0.0
+    sought = None  # 같은 목표로 두 번 건너뛰지 않는다(MEVA 끝 몇 장은 POS_MSEC가 0으로 나온다)
     try:
-        while i < len(want) and cap.grab():
+        while i < len(want):
+            if want[i] - ms > SEEK_MIN_MS and sought != want[i]:
+                _seek(cap, want[i])
+                sought = want[i]
+            if not cap.grab():
+                break
             ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-            if want[i] > ms + 1.0:
+            if want[i] > ms + FRAME_TOL_MS:
                 continue
             ok, frame = cap.retrieve()
             if not ok:
                 continue
-            while i < len(want) and want[i] <= ms + 1.0:
+            while i < len(want) and want[i] <= ms + FRAME_TOL_MS:
                 out[want[i]] = frame
                 i += 1
     finally:

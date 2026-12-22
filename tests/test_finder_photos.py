@@ -114,6 +114,18 @@ def test_probe_and_read_frames(video):
         photos.read_frames(src, [4000, 99_000])
 
 
+def test_read_frames_seek_gives_the_same_frames(video, monkeypatch):
+    src = photos.source_of(VIDEO)
+    ts = [0, 1100, 12_345, 15_000, 19_800]
+    jumped = photos.read_frames(src, ts)  # 1100 → 12345는 10초를 넘어 건너뛴다
+    monkeypatch.setattr(photos, "SEEK_MIN_MS", 1e9)
+    straight = photos.read_frames(src, ts)
+    assert all(np.array_equal(jumped[t], straight[t]) for t in ts)
+    monkeypatch.setattr(photos, "SEEK_MIN_MS", 0.0)  # 늘 건너뛰어도 같다
+    monkeypatch.setattr(photos, "SEEK_BACK_MS", 0.0)
+    assert all(np.array_equal(photos.read_frames(src, ts)[t], straight[t]) for t in ts)
+
+
 def test_make_writes_planned_sizes_once(video):
     s = Scene(VIDEO, 1000, 3000, box=(10, 10, 60, 60))
     ps = plan(s, 1000, mode="frame", frame_size=(320, 180)) + plan(s, 1000)
