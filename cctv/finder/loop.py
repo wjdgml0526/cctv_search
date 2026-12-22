@@ -6,6 +6,7 @@
   "장면 N개 확인, M개 남음. 더 찾아볼까요?"라고 묻는다(금액은 사람에게 보이지 않는다). 더 찾으면 한도를
   RAISE_KRW 올리고, 그만이면 마무리 몫(cost.FINISH_KRW)으로 계획 LLM이 finish를 부르게 한다.
 - 단계 수: MAX_STEPS번 계획하면 멈춘다(status=steps).
+- run_code(sandbox.py)는 격리된 곳에서 돈다. GPU를 쓰고 1800초를 넘을 수 있으면 먼저 묻는다. GPU 시간은 장부에 적는다.
 - 묻기는 LangGraph interrupt다. run()이 질문을 돌려주고, 답을 주고 run()을 다시 부르면 이어 간다.
 - 이어 하기: LangGraph 체크포인트(SqliteSaver)가 마디가 끝날 때마다 대화와 장면을 저장한다. 프로세스가 죽으면
   끝난 마디는 다시 하지 않고, 하던 마디를 처음부터 한다. 그때 답을 못 받은 계획 호출은 장부가 잡아 둔 금액으로
@@ -39,6 +40,7 @@ from langgraph.types import Command, interrupt
 from cctv.finder.cost import Ledger, OverBudget
 from cctv.finder.judge import Judge
 from cctv.finder.photos import Scene
+from cctv.finder.sandbox import ASK_OVER_S, Sandbox
 from cctv.finder.tools import MAX_JUDGE, TOOLS, Workspace, scene_rows
 
 MODEL = "gpt-6.1-terra"
@@ -61,6 +63,8 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
 - 처음에 set_mode로 one(하나 찾으면 끝) 또는 all(빠짐없이 확인)을 정한다. 사용자가 바꾸면 따른다.
 - judge는 돈이 든다. 점수 순 위쪽부터 조금씩(예: 10~20장면) 보고, 결과를 보고 다음을 정한다.
   one이면 그럴듯한 후보가 나오는 대로 show로 보여 주고, 충분하면 finish한다.
+- rank와 judge로 풀기 어려운 조건(시간 순서, 위치, 머문 시간, 사람 수 세기 등)은 run_code로 전처리 결과를
+  계산해 장면 묶음을 만든다. 돈은 들지 않지만 GPU 작업은 오래 걸릴 수 있으니 필요한 만큼만 쓴다.
 - 사람이 확인하기 전에는 찾았다고 단정하지 않는다. finish의 summary에는 본 범위와 보지 않은 것을 함께 적는다.
 - 사용자에게 보이는 글은 한국어로 쓴다."""
 
@@ -139,9 +143,11 @@ def _refused_before_billing(e: Exception) -> bool:
 class Loop:
     def __init__(self, search_id: str, chat, ledger: Ledger, ws: Workspace, model: str = MODEL,
                  out_dir: Path = OUT_DIR, max_steps: int = MAX_STEPS, max_output: int = MAX_OUTPUT,
-                 refused: Callable[[Exception], bool] = _refused_before_billing, judge: Judge | None = None):
+                 refused: Callable[[Exception], bool] = _refused_before_billing, judge: Judge | None = None,
+                 sandbox: Sandbox | None = None):
         self.id, self.chat, self.ledger, self.ws, self.model = search_id, chat, ledger, ws, model
         self.judge = judge
+        self.sandbox = sandbox
         self.dir = out_dir / search_id
         self.max_steps, self.max_output, self.refused = max_steps, max_output, refused
 
@@ -243,6 +249,8 @@ class Loop:
             return res, {}
         if name == "judge":
             return self._judge(args, s, out), {}
+        if name == "run_code":
+            return self._run_code(args, call_id, s, out), {}
         if name == "show":
             known = self._known(s, out)
             ids = [i for i in args.get("scene_ids", []) if i in known]
@@ -311,6 +319,33 @@ class Loop:
             out["pending"] = {"kind": "budget"}
         return res
 
+    def _run_code(self, args: dict, call_id: str, s: State, out: dict) -> dict:
+        if self.sandbox is None:
+            raise RuntimeError("격리 실행 환경이 없다")
+        if self._needs_ok(args) and s.get("replies", {}).get(call_id) != "ok":
+            return {"error": "사람이 이 긴 GPU 작업을 허락하지 않았다. 더 짧게 나누거나 다른 방법을 쓴다."}
+        data = self.ws.code_data(args.get("videos"), self.dir / "code")
+        gpu = bool(args.get("gpu"))
+        run = self.sandbox.run(args["code"], data, int(args.get("timeout_s") or 300), gpu)
+        if gpu and not run.reused:
+            self.ledger.add_gpu(self.id, "run_code", run.seconds, note=str(args.get("purpose", ""))[:200])
+        res = run.to_dict()
+        r = run.result
+        if isinstance(r, dict) and isinstance(r.get("scenes"), list):
+            scenes, bad = self.ws.code_scenes(r["scenes"], f"code:{call_id}")
+            name = args.get("name") or f"code{len(s.get('sets', {})) + len(out['sets']) + 1}"
+            out["scenes"] |= {sc.id: sc.to_dict() for sc in scenes}
+            out["sets"] |= {name: list(dict.fromkeys(sc.id for sc in scenes))}
+            res["result"] = {k: v for k, v in r.items() if k != "scenes"}
+            res["set"] = {"name": name, "count": len(scenes), "top": scene_rows(scenes)}
+            if bad:
+                res["set"]["rejected"] = bad[:20]
+        return res
+
+    @staticmethod
+    def _needs_ok(args: dict) -> bool:
+        return bool(args.get("gpu")) and int(args.get("timeout_s") or 0) > ASK_OVER_S
+
     def ask(self, s: State) -> dict:
         """사람에게 묻는다. interrupt 앞에는 부작용이 없어야 한다(이어 할 때 이 마디가 처음부터 다시 돈다)."""
         if (s.get("pending") or {}).get("kind") == "budget":
@@ -335,6 +370,13 @@ class Loop:
             return upd
         tc = self._open_ask(s)
         args = tc.get("args", {})
+        if tc["name"] == "run_code":
+            mins = round(int(args.get("timeout_s") or 0) / 60)
+            reply = interrupt({"kind": "gpu", "message": f"GPU 작업이 최대 {mins}분 걸릴 수 있어요. 진행할까요?",
+                               "detail": str(args.get("purpose", "")), "options": ["진행", "취소"],
+                               "mode": s.get("mode", "")})
+            self.trace("gpu_ok", ok=bool(reply.get("ok")), call=tc["id"])
+            return {"replies": {tc["id"]: "ok" if reply.get("ok") else "no"}}
         reply = interrupt({"kind": "question", "message": args.get("question", ""), "options": args.get("options"),
                            "mode": s.get("mode", "")})
         answer = str(reply.get("answer", ""))
@@ -364,12 +406,13 @@ class Loop:
 
     @staticmethod
     def _open_ask(s: State) -> dict | None:
-        """마지막 계획 답의 ask 호출 중 아직 답을 받지 않은 첫 것."""
+        """마지막 계획 답에서 사람의 답이 필요한데 아직 못 받은 첫 호출(ask, 긴 GPU run_code)."""
         last = s["messages"][-1]
         if not isinstance(last, AIMessage):
             return None
         done = s.get("replies", {})
-        return next((tc for tc in last.tool_calls if tc["name"] == "ask" and tc["id"] not in done), None)
+        return next((tc for tc in last.tool_calls if tc["id"] not in done and (
+            tc["name"] == "ask" or (tc["name"] == "run_code" and Loop._needs_ok(tc.get("args", {}))))), None)
 
     def fallback(self, s: State, status: str) -> dict:
         """계획 LLM이 finish를 못 부르고 끝날 때의 결과: 보여 준 장면과 yes 판단 장면."""
@@ -426,7 +469,8 @@ class Loop:
 def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, reply: dict | None = None) -> dict:
     """처음이면 시작하고, 이미 있으면 멈춘 곳에서 이어 간다. 사람에게 물을 것이 생기면 멈추고
     상태 값에 "question"(interrupt 내용)을 담아 돌려준다. 그 답은 reply로 주고 다시 부른다.
-    reply: 비용 질문이면 {"more": bool}, ask 도구면 {"answer": str}. 둘 다 "mode"(one/all)를 더할 수 있다."""
+    reply: 비용 질문이면 {"more": bool}, ask 도구면 {"answer": str}, 긴 GPU 작업이면 {"ok": bool}.
+    비용 질문과 ask에는 "mode"(one/all)를 더할 수 있다."""
     from langsmith import tracing_context
 
     loop.ledger.open_search(loop.id, limit_krw)

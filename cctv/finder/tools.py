@@ -1,10 +1,11 @@
-"""새 검색에서 계획 LLM이 부르는 도구: overview, look, rank, judge, show, ask, set_mode, finish.
+"""새 검색에서 계획 LLM이 부르는 도구: overview, look, rank, judge, run_code, show, ask, set_mode, finish.
 
 judge만 따로 LLM을 불러 돈이 든다(judge.py). look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다.
 도구 결과는 계획 LLM이 읽을 짧은 글(JSON)이고, 장면은 번호로 넘긴다. 장면 전체는 루프 상태에 쌓아 두고
 이름 붙은 묶음(set)으로 다시 부른다. 예전 검색 코드(tools, rank, clip_rank, search)는 쓰지 않는다.
 """
 
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
@@ -25,6 +26,7 @@ NMS_MS = 4000.0  # 같은 영상·같은 종류에서 이보다 가까운 표본
 MIX_TAKE = 5  # mix: 종류마다 번갈아 꺼낼 장수
 MAX_JUDGE = 40  # judge 한 번에 볼 장면 수
 MAX_SHOTS = 12  # judge 장면 하나의 칸 수
+MAX_CODE_SCENES = 300  # run_code 결과에서 받는 장면 수
 
 
 def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
@@ -63,6 +65,20 @@ TOOLS = [
                   "description": "crop: 대상만 크게(물건·옷), frame: 화면 전체에 대상 표시(위치·행동)"},
          "step_ms": {"type": "number", "description": "칸 사이 간격 ms(200~2000). 짧은 동작은 짧게"}},
         ["question", "set", "scene_ids", "limit", "mode", "step_ms"]),
+    _fn("run_code", "분석용 파이썬 코드를 격리된 곳에서 돌린다. 돈은 들지 않지만 시간과 GPU를 쓴다. "
+        "네트워크와 API 키는 없고, 이 검색의 영상과 전처리 결과만 읽을 수 있다(/data/manifest.json에 경로). "
+        "쓸 수 있는 곳은 /work, /tmp뿐이다. numpy, opencv(cv2), torch, ultralytics, transformers와 "
+        "cctv 패키지(/app/cctv)를 쓸 수 있고, 가중치는 /app/weights(yolo26l.pt, yolo26l-pose.pt 등)에 있다. "
+        "결과는 /work/result.json에 open(..., 'w')로 JSON을 쓴다(256KB까지). 그 안에 scenes "
+        "([{video, start_ms, end_ms, box|null, track|null, note}])가 있으면 name 묶음으로 만든다. "
+        "표준 출력은 끝 8000자만 돌아온다. 사진을 LLM에 보낼 수 없다(사진은 look·judge로).",
+        {"purpose": {"type": "string", "description": "무엇을 왜 하는지 한 줄"},
+         "code": {"type": "string"},
+         "videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
+         "timeout_s": {"type": "integer", "description": "최대 실행 시간(초, 3600까지). 1800을 넘고 GPU를 쓰면 사람에게 먼저 묻는다"},
+         "gpu": {"type": "boolean"},
+         "name": {"type": ["string", "null"], "description": "scenes를 담을 묶음 이름"}},
+        ["purpose", "code", "videos", "timeout_s", "gpu", "name"]),
     _fn("show", "후보 장면을 지금 사람에게 보여 준다(검색은 계속된다). 하나 찾기에서 그럴듯한 후보가 나오면 바로 쓴다.",
         {"scene_ids": {"type": "array", "items": {"type": "string"}}, "note": {"type": "string"}},
         ["scene_ids", "note"]),
@@ -168,6 +184,65 @@ class Workspace:
         ps = photos.plan(scene, max(200.0, min(2000.0, step_ms)), 0.0, mode, boxes, MAX_SHOTS, dur, size, self.out_dir)
         photos.make(ps, self.source)
         return ps
+
+    # --- run_code ---
+
+    def code_data(self, videos: list[str] | None, manifest_dir: Path) -> dict[str, Path]:
+        """격리 실행에서 읽을 파일: 안쪽 경로 → 바깥 경로. /data/manifest.json에 영상마다 경로와 정보를 적는다."""
+        vids = videos or self.videos
+        for v in vids:
+            self._check(v)
+        data: dict[str, Path] = {}
+        manifest: dict = {"videos": {}, "note": "시각은 영상 안 ms. 트랙 boxes는 [ms, x1, y1, x2, y2]. "
+                          "sweep samples는 [ms, [[cls, conf, x1, y1, x2, y2, static], ...]]."}
+        for v in vids:
+            try:
+                src = self.source(v)
+            except OSError:
+                continue
+            size, dur = self.probe(v)
+            item: dict = {"video": f"/data/videos/{src.name}", "duration_ms": dur, "frame_size": list(size)}
+            data[item["video"]] = src
+            start = start_time_or_none(src)
+            item["start"] = start.isoformat(timespec="seconds") if start else None
+            for k, rel in (("sweep", f"sweep/{v}.json"), ("motion", f"motion/{v}.json"),
+                           ("tracks", f"candidates/{v}/tracks.json"), ("clip_index", f"clip/{v}/index.json"),
+                           ("clip_embeddings", f"clip/{v}/embeddings.npy")):
+                f = self.cache / rel
+                if f.exists():
+                    item[k] = f"/data/cache/{rel}"
+                    data[item[k]] = f
+            manifest["videos"][v] = item
+        text = json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True)
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        mf = manifest_dir / f"manifest-{hashlib.sha1(text.encode()).hexdigest()[:12]}.json"
+        mf.write_text(text)
+        data["/data/manifest.json"] = mf
+        return data
+
+    def code_scenes(self, items: list, source: str) -> tuple[list[Scene], list[str]]:
+        """run_code가 낸 장면을 검사해 받는다. 틀린 것은 이유와 함께 버린다."""
+        out, bad = [], []
+        for i, d in enumerate(items[:MAX_CODE_SCENES]):
+            try:
+                v = d["video"]
+                self._check(v)
+                _, dur = self.probe(v)
+                s, e = float(d["start_ms"]), float(d["end_ms"])
+                if not 0 <= s <= e or (dur is not None and s > dur):
+                    raise ValueError(f"시각이 틀렸다: {s}~{e}")
+                box = d.get("box")
+                if box is not None:
+                    box = tuple(int(x) for x in box)
+                    if len(box) != 4 or box[0] >= box[2] or box[1] >= box[3]:
+                        raise ValueError(f"box가 틀렸다: {box}")
+                out.append(Scene(v, s, min(e, dur) if dur else e, box=box, track=d.get("track") or None,
+                                 source=source, note=str(d.get("note", ""))[:200]))
+            except (KeyError, TypeError, ValueError) as e:
+                bad.append(f"{i}: {type(e).__name__}: {e}")
+        if len(items) > MAX_CODE_SCENES:
+            bad.append(f"{MAX_CODE_SCENES}개를 넘는 {len(items) - MAX_CODE_SCENES}개는 받지 않았다")
+        return out, bad
 
     # --- rank ---
 

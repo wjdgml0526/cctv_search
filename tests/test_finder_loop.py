@@ -250,3 +250,70 @@ def test_step_limit(tmp_path, led, ws):  # noqa: F811
     chat = FakeChat([ai(("overview", {})) for _ in range(5)])
     v = run(make(chat, led, ws, tmp_path, max_steps=2), "x")
     assert v["status"] == "steps" and v["steps"] == 2 and len(chat.seen) == 2
+
+
+class FakeSandbox:
+    def __init__(self, result=None, seconds=3.0):
+        self.calls, self.result, self.seconds = [], result, seconds
+
+    def run(self, code, data, timeout_s, gpu):
+        from cctv.finder.sandbox import CodeRun
+        self.calls.append((code, sorted(data), timeout_s, gpu))
+        return CodeRun(0, self.seconds, False, "done", "", self.result)
+
+
+def CODE(timeout_s=60, gpu=False, name="near_door"):
+    return ("run_code", {"purpose": "문 앞에 5초 넘게 머문 트랙", "code": "print(1)", "videos": None,
+                         "timeout_s": timeout_s, "gpu": gpu, "name": name})
+
+
+def test_run_code_makes_a_set_and_logs_gpu(tmp_path, led, ws):  # noqa: F811
+    sb = FakeSandbox({"count": 2, "scenes": [{"video": VIDEO, "start_ms": 1000, "end_ms": 4000, "box": None},
+                                             {"video": "nope", "start_ms": 0, "end_ms": 1}]})
+    chat = FakeChat([ai(CODE(gpu=True)), ai(text="끝")])
+    v = run(make(chat, led, ws, tmp_path, sandbox=sb), "x")
+    assert v["status"] == "answered" and len(v["sets"]["near_door"]) == 1
+    _code, data, timeout_s, gpu = sb.calls[0]
+    assert "/data/manifest.json" in data and gpu and timeout_s == 60
+    res = json.loads(next(m for m in chat.seen[1] if isinstance(m, ToolMessage)).content.split("\n")[0])
+    assert res["result"] == {"count": 2} and res["set"]["count"] == 1 and len(res["set"]["rejected"]) == 1
+    assert led.summary("s1")["gpu_s"] == 3.0
+
+
+def test_long_gpu_run_asks_first(tmp_path, led, ws):  # noqa: F811
+    sb = FakeSandbox({"n": 1})
+    second = ai(CODE(timeout_s=3000, gpu=True))
+    second.tool_calls[0]["id"] = "c9-run_code"  # 실제 API의 호출 id는 매번 다르다
+    chat = FakeChat([ai(CODE(timeout_s=3000, gpu=True)), second, ai(text="끝")])
+    loop = make(chat, led, ws, tmp_path, sandbox=sb)
+    v = run(loop, "x")
+    assert v["question"]["kind"] == "gpu" and v["question"]["message"] == "GPU 작업이 최대 50분 걸릴 수 있어요. 진행할까요?"
+    assert sb.calls == []
+    v = run(loop, "x", reply={"ok": True})
+    assert len(sb.calls) == 1 and v["question"]["kind"] == "gpu"  # 두 번째 호출은 다시 묻는다
+    v = run(loop, "x", reply={"ok": False})
+    assert v["status"] == "answered" and len(sb.calls) == 1
+    refused = next(m for m in chat.seen[2] if isinstance(m, ToolMessage) and m.tool_call_id.endswith("run_code")
+                   and "허락하지" in m.content)
+    assert refused
+    short = FakeChat([ai(CODE(timeout_s=3000, gpu=False)), ai(text="끝")])  # CPU면 묻지 않는다
+    assert "question" not in run(Loop("s2", short, led, ws, out_dir=tmp_path / "r2", sandbox=sb), "x")
+
+
+@pytest.mark.skipif(bool(__import__("cctv.finder.sandbox", fromlist=["x"]).available()), reason="격리 실행 불가")
+def test_run_code_for_real_reads_the_manifest(tmp_path, led, ws):  # noqa: F811
+    from cctv.finder.sandbox import Sandbox
+    code = """import json
+m = json.load(open('/data/manifest.json'))
+v, item = next(iter(m['videos'].items()))
+tracks = json.load(open(item['tracks']))['tracks']
+scenes = [{'video': v, 'start_ms': t['start_ms'], 'end_ms': t['end_ms'], 'track': t['id'], 'box': None} for t in tracks]
+open('/work/result.json', 'w').write(json.dumps({'scenes': scenes, 'n': len(tracks)}))
+"""
+    chat = FakeChat([ai(("run_code", {"purpose": "트랙 전부", "code": code, "videos": None, "timeout_s": 60,
+                                      "gpu": False, "name": None})), ai(text="끝")])
+    v = run(make(chat, led, ws, tmp_path, sandbox=Sandbox(tmp_path / "code", mem_gb=2)), "x")
+    res = json.loads(next(m for m in chat.seen[1] if isinstance(m, ToolMessage)).content.split("\n")[0])
+    assert res["exit"] == 0, res
+    (sid,) = v["sets"]["code1"]
+    assert v["scenes"][sid]["track"] == "t1" and v["scenes"][sid]["end_ms"] == 4000

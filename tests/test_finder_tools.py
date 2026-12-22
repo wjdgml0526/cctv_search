@@ -59,7 +59,7 @@ def ws(tmp_path):
 
 def test_tool_schemas_are_strict():
     names = [t["name"] for t in TOOLS]
-    assert names == ["overview", "look", "rank", "judge", "show", "ask", "set_mode", "finish"]
+    assert names == ["overview", "look", "rank", "judge", "run_code", "show", "ask", "set_mode", "finish"]
     for t in TOOLS:
         p = t["parameters"]
         assert p["additionalProperties"] is False and set(p["required"]) == set(p["properties"])
@@ -141,3 +141,30 @@ def test_scene_photos_follow_the_track_and_fall_back_to_frame(ws):
     whole = ws.scene_photos(Scene(VIDEO, 0, 2000), "crop", 50)  # 자를 곳이 없으면 화면 전체, 간격은 200ms 이상
     assert all(sh.box is None for p in whole for sh in p.shots)
     assert [sh.ms for p in whole for sh in p.shots][:2] == [0, 200]
+
+
+def test_code_data_lists_only_this_search(ws, tmp_path):
+    data = ws.code_data(None, tmp_path / "m")
+    m = json.loads(data["/data/manifest.json"].read_text())
+    assert list(m["videos"]) == [VIDEO]  # OTHER는 전처리가 없어 빠진다
+    item = m["videos"][VIDEO]
+    assert item["duration_ms"] == 10_000 and item["start"].endswith("11:10:01")
+    assert item["tracks"] == f"/data/cache/candidates/{VIDEO}/tracks.json"
+    assert data[item["video"]].name.startswith(VIDEO) and data[item["sweep"]].exists()
+    assert ws.code_data(None, tmp_path / "m")["/data/manifest.json"] == data["/data/manifest.json"]
+    with pytest.raises(ValueError):
+        ws.code_data(["nope"], tmp_path / "m")
+
+
+def test_code_scenes_validates(ws):
+    ok, bad = ws.code_scenes([
+        {"video": VIDEO, "start_ms": 1000, "end_ms": 3000, "box": [1, 2, 30, 40], "note": "a"},
+        {"video": VIDEO, "start_ms": 9000, "end_ms": 99_000},  # 끝은 영상 길이로 자른다
+        {"video": "nope", "start_ms": 0, "end_ms": 1},
+        {"video": VIDEO, "start_ms": 5, "end_ms": 1},
+        {"video": VIDEO, "start_ms": 0, "end_ms": 1, "box": [5, 5, 1, 1]},
+        {"start_ms": 0},
+    ], "code:c1")
+    assert [(s.start_ms, s.end_ms, s.box, s.source) for s in ok] == [
+        (1000, 3000, (1, 2, 30, 40), "code:c1"), (9000, 10_000, None, "code:c1")]
+    assert ok[0].note == "a" and [b.split(":")[0] for b in bad] == ["2", "3", "4", "5"]
