@@ -16,6 +16,9 @@
 - 검색·전처리·구역 작업이 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
 """
 
+import signal
+import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +31,7 @@ from app.worker.videos import is_ready, remove_files, scan, scan_sources, source
 MAX_SEARCHES = 4
 POLL_S = 2.0
 SCAN_EVERY_S = 300.0
+CHILD_STOP_S = 10.0  # 끌 때 자식 프로세스를 기다리는 시간(serve는 작업자를 20초 기다린다)
 
 
 def sync(con) -> None:
@@ -313,15 +317,38 @@ def main() -> None:
     zone_run: dict = {}
     clip_run: dict = {}
     lock = ShutdownLock()
-    while True:
-        delete_videos(con)
-        register_uploads(con)
-        check_searches(con, searches)
-        check_prep(con, prep)
-        check_zones(con, zone_run)
-        check_clips(con, clip_run)
-        lock.hold(db.has_pending(con))
-        if time.monotonic() - scanned > SCAN_EVERY_S:
-            sync(con)
-            scanned = time.monotonic()
-        time.sleep(POLL_S)
+    signal.signal(signal.SIGTERM, lambda sig, frame: sys.exit(128 + sig))  # finally에서 자식을 끈다
+    try:
+        while True:
+            delete_videos(con)
+            register_uploads(con)
+            check_searches(con, searches)
+            check_prep(con, prep)
+            check_zones(con, zone_run)
+            check_clips(con, clip_run)
+            lock.hold(db.has_pending(con))
+            if time.monotonic() - scanned > SCAN_EVERY_S:
+                sync(con)
+                scanned = time.monotonic()
+            time.sleep(POLL_S)
+    finally:
+        procs = [p for _, p in searches.values()] + [r.get("proc") for r in (prep, zone_run, clip_run)]
+        stop_children(procs)
+        lock.hold(False)
+
+
+def stop_children(procs: list, wait_s: float = CHILD_STOP_S) -> None:
+    """작업자가 끝날 때 띄운 프로세스를 끈다. 남겨 두면 다음 작업자가 같은 검색·전처리를 또 띄워 둘이 된다.
+    검색은 다음에 띄울 때 이어 가고, 전처리·구역·자르기는 시작할 때 다시 줄 세운다."""
+    alive = [p for p in procs if p is not None and p.poll() is None]
+    for p in alive:
+        p.terminate()
+    deadline = time.monotonic() + wait_s
+    for p in alive:
+        try:
+            p.wait(max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    if alive:
+        print(f"작업자 종료: 자식 프로세스 {len(alive)}개를 껐다", flush=True)

@@ -11,11 +11,22 @@
 """
 
 import argparse
+import signal
 import subprocess
 import sys
 import threading
 
 RESTART_DELAY_S = 5.0
+WORKER_STOP_S = 20.0  # 작업자가 자식 프로세스를 끄고 나갈 때까지 기다린다(작업자 쪽은 10초)
+
+
+def exit_on_sigterm() -> None:
+    """SIGTERM을 SystemExit로 바꿔 finally가 돌게 한다.
+
+    uvicorn은 SIGTERM으로 정상 종료한 뒤 원래 처리기를 되돌리고 같은 신호를 다시 보낸다(uvicorn/server.py
+    capture_signals). 원래 처리기가 기본값이면 그 자리에서 죽어 작업자 끄기가 돌지 않는다.
+    """
+    signal.signal(signal.SIGTERM, lambda sig, frame: sys.exit(128 + sig))
 
 
 def run_web(host: str, port: int, reload: bool = False) -> None:
@@ -36,6 +47,7 @@ def keep_worker(stop: threading.Event, holder: dict, delay_s: float = RESTART_DE
 
 def serve(host: str, port: int) -> None:
     """웹과 작업자를 함께 띄운다. 웹을 끄면 작업자도 끈다(하던 검색은 다음에 띄울 때 이어 간다)."""
+    exit_on_sigterm()
     stop, holder = threading.Event(), {}
     threading.Thread(target=keep_worker, args=(stop, holder), daemon=True).start()
     try:
@@ -45,7 +57,7 @@ def serve(host: str, port: int) -> None:
         if (proc := holder.get("proc")) and proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(10)
+                proc.wait(WORKER_STOP_S)
             except subprocess.TimeoutExpired:
                 proc.kill()
 
