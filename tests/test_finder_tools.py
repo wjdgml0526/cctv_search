@@ -1,0 +1,131 @@
+import json
+
+import cv2
+import numpy as np
+import pytest
+
+from cctv.clip_index import ClipParams, save_index
+from cctv.finder.photos import Scene
+from cctv.finder.tools import (
+    TOOLS,
+    Workspace,
+    interleave,
+    percentile,
+    ranked,
+    scene_rows,
+    zone_boxes,
+)
+
+VIDEO = "2018-03-07.11-10-01.11-15-01.bus.G506"
+OTHER = "2018-03-07.11-15-01.11-20-01.bus.G506"
+
+
+class FakeEncoder:
+    def texts(self, texts):
+        return np.array([[1.0, 0.0, 0.0]], np.float32)
+
+
+def _clip(cache, video, rows, emb):
+    save_index(cache / "clip" / video, rows, np.asarray(emb, np.float16), ClipParams(), "x")
+
+
+@pytest.fixture
+def ws(tmp_path):
+    cache = tmp_path / "cache"
+    src = tmp_path / f"{VIDEO}.r13.avi"
+    vw = cv2.VideoWriter(str(src), cv2.VideoWriter_fourcc(*"MJPG"), 5, (320, 180))
+    for i in range(50):  # 10초
+        vw.write(np.full((180, 320, 3), i * 4, np.uint8))
+    vw.release()
+    (cache / "motion").mkdir(parents=True)
+    (cache / "motion" / f"{VIDEO}.json").write_text(json.dumps({"source": str(src)}))
+    (cache / "sweep").mkdir()
+    dets = [["person", 0.9, 1, 2, 3, 4, 0], ["car", 0.8, 1, 2, 3, 4, 1]]
+    (cache / "sweep" / f"{VIDEO}.json").write_text(json.dumps({"samples": [[0, dets], [500, dets[:1]]]}))
+    zones = tmp_path / "zones"
+    zones.mkdir()
+    (zones / "G506.json").write_text(json.dumps({"camera": "G506", "frame_size": [320, 180], "grid": [8, 6],
+                                                "zones": [{"name": "문 앞", "desc": "d", "cells": ["A1", "B2"]}]}))
+    rows = [[1000, "track", "t1", 0, 0, 10, 10], [2000, "track", "t1", 0, 0, 10, 10],  # 같은 트랙 4초 안: 하나로
+            [1500, "track", "t2", 5, 5, 20, 20], [3000, "whole", "", 0, 0, 320, 180],
+            [8000, "whole", "", 0, 0, 320, 180], [4000, "motion", "", 1, 1, 9, 9]]
+    emb = [[0.9, 0.1, 0], [0.95, 0, 0], [0.5, 0.5, 0], [0.7, 0, 0], [0.1, 0, 0], [0.3, 0, 0]]
+    _clip(cache, VIDEO, rows, emb)
+    return Workspace([VIDEO, OTHER], cache=cache, zones_dir=zones, encoder=FakeEncoder(), out_dir=tmp_path / "out")
+
+
+def test_tool_schemas_are_strict():
+    names = [t["name"] for t in TOOLS]
+    assert names == ["overview", "look", "rank", "finish"]
+    for t in TOOLS:
+        p = t["parameters"]
+        assert p["additionalProperties"] is False and set(p["required"]) == set(p["properties"])
+
+
+def test_overview_reports_video_zones_and_yolo(ws):
+    o = ws.overview()
+    a, b = o["videos"]
+    assert a["video"] == VIDEO and a["camera"] == "G506" and a["start"].endswith("11:10:01")
+    assert a["duration_s"] == 10.0 and a["frame_size"] == [320, 180]
+    assert a["yolo_2fps_moving"] == {"person": 2} and a["yolo_2fps_static"] == {"car": 1}
+    assert a["zones"] == [{"name": "문 앞", "desc": "d", "box": [0, 0, 80, 60]}]
+    assert a["ready"] == ["clip"]
+    assert b == {"video": OTHER, "error": "전처리(motion)가 없다"}
+    assert "틀릴 수" in o["note"]
+
+
+def test_zone_boxes_wraps_cells():
+    z = {"frame_size": [800, 600], "grid": [8, 6], "zones": [{"name": "a", "cells": ["A1", "C3"]}]}
+    assert zone_boxes(z) == [{"name": "a", "desc": "", "box": [0, 0, 300, 300]}]
+
+
+def test_look_makes_photos_and_checks_input(ws):
+    res, ps = ws.look(VIDEO, [1000, 3000, 5000], "frame", [10, 10, 50, 50])
+    assert res["photos"] == len(ps) == 1 and res["tokens"] == ps[0].tokens and res["times_ms"] == [1000, 3000, 5000]
+    assert all((ws.out_dir / VIDEO).joinpath(p.path.split("/")[-1]).exists() for p in ps)
+    _, again = ws.look(VIDEO, [5000, 1000, 3000], "frame", [10, 10, 50, 50])
+    assert again[0].path == ps[0].path  # 순서가 달라도 같은 사진
+    _, crop = ws.look(VIDEO, [2000], "crop", [10, 10, 50, 50])
+    assert crop[0].shots[0].box == (10, 10, 50, 50)
+    with pytest.raises(ValueError, match="범위"):
+        ws.look("nope", [0], "frame", None)
+    with pytest.raises(ValueError, match="8장"):
+        ws.look(VIDEO, list(range(9)), "frame", None)
+    with pytest.raises(ValueError, match="길이"):
+        ws.look(VIDEO, [60_000], "frame", None)
+    with pytest.raises(ValueError, match="box"):
+        ws.look(VIDEO, [0], "crop", None)
+
+
+def test_rank_track_nms_and_missing_index(ws):
+    scenes, missing = ws.rank("a person", "track", None, None)
+    assert missing == [OTHER]
+    assert [(s.track, s.extra["at_ms"]) for s in scenes] == [("t1", 2000), ("t2", 1500)]  # t1의 1000은 빠진다
+    s = scenes[0]
+    assert (s.start_ms, s.end_ms, s.box, s.source) == (1000, 3000, (0, 0, 10, 10), "clip:track")
+    assert s.extra["score"] == 1.0
+    whole, _ = ws.rank("x", "whole", None, [VIDEO])
+    assert [w.box for w in whole] == [None, None] and whole[0].extra["at_ms"] == 3000
+    with pytest.raises(ValueError):
+        ws.rank("x", "nope", None, None)
+
+
+def test_rank_mix_interleaves_in_order(ws):
+    mix, _ = ws.rank("x", "mix", ["whole", "motion", "track"], None)
+    assert [s.source for s in mix] == ["clip:whole"] * 2 + ["clip:motion"] + ["clip:track"] * 2
+
+
+def test_rank_percentile_is_across_videos(tmp_path, ws):
+    _clip(ws.cache, OTHER, [[0, "whole", "", 0, 0, 1, 1]], [[1.0, 0, 0]])
+    whole, missing = ws.rank("x", "whole", None, None)
+    assert missing == [] and whole[0].video == OTHER and [w.extra["score"] for w in whole] == [1.0, 0.5, 0.0]
+
+
+def test_helpers():
+    assert list(percentile(np.array([3.0, 1.0, 2.0]))) == [1.0, 0.0, 0.5]
+    a, b = Scene(VIDEO, 0, 1000), Scene(VIDEO, 5000, 6000)
+    assert interleave({"x": [a, b], "y": [a]}, 1) == [a, b]
+    assert ranked({}, np.zeros(3), "whole") == []
+    rows = scene_rows([Scene(VIDEO, 0.4, 1000.6, box=(1, 2, 3, 4), track="t", extra={"score": 0.5, "sim": 1})])
+    assert rows == [{"id": rows[0]["id"], "video": VIDEO, "start_ms": 0, "end_ms": 1001, "box": [1, 2, 3, 4],
+                     "track": "t", "score": 0.5}]

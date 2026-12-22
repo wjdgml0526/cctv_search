@@ -1,0 +1,249 @@
+"""새 검색에서 계획 LLM이 부르는 도구(3단계: overview, look, rank, finish).
+
+도구는 돈이 들지 않는다. look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다(loop가 센다).
+도구 결과는 계획 LLM이 읽을 짧은 글(JSON)이고, 장면은 번호로 넘긴다. 장면 전체는 루프 상태에 쌓아 두고
+이름 붙은 묶음(set)으로 다시 부른다. 예전 검색 코드(tools, rank, clip_rank, search)는 쓰지 않는다.
+"""
+
+import json
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+from cctv.clip_index import KINDS, MOTION, TRACK, WHOLE, ClipIndex, load_index
+from cctv.finder import photos
+from cctv.finder.photos import Scene
+from cctv.video import camera_key, start_time_or_none
+
+MAX_LOOK = 8  # look 한 번에 볼 시각 수
+MAX_SHOW = 40  # 도구 결과에 적는 장면 수
+MAX_KEEP = 300  # 묶음에 담아 두는 장면 수
+SCENE_HALF_MS = 1000.0  # CLIP 표본 하나를 장면으로 만들 때 앞뒤 길이
+NMS_MS = 4000.0  # 같은 영상·같은 종류에서 이보다 가까운 표본은 같은 장면으로 본다
+MIX_TAKE = 5  # mix: 종류마다 번갈아 꺼낼 장수
+
+
+def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
+    return {"type": "function", "name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": required, "additionalProperties": False}}
+
+
+TOOLS = [
+    _fn("overview", "검색할 영상들의 요약: 길이, 시작 시각, 카메라, 화면 크기, 구역 이름과 위치, "
+        "YOLO가 본 물체 수, 준비된 데이터. 돈이 들지 않는다. 처음에 한 번 부른다.", {}, []),
+    _fn("look", "영상의 정해진 시각 화면을 직접 본다(한 번에 8장까지). 구역 이름을 믿기 전에 실제 위치를 확인하거나, "
+        "장면 하나를 대충 볼 때 쓴다. 사진은 다음 호출의 입력이 되어 비용이 든다(화면 4장에 약 650토큰).",
+        {"video": {"type": "string"}, "at_ms": {"type": "array", "items": {"type": "number"}},
+         "mode": {"type": "string", "enum": ["frame", "crop"], "description": "frame: 화면 전체, crop: box만 잘라 크게"},
+         "box": {"type": ["array", "null"], "items": {"type": "integer"},
+                 "description": "[x1, y1, x2, y2] 원본 좌표. frame이면 빨간 테두리, crop이면 자를 곳"}},
+        ["video", "at_ms", "mode", "box"]),
+    _fn("rank", "SigLIP 2 이미지-글 유사도로 장면을 찾아 점수 순 묶음(set)을 만든다. 돈이 들지 않는다. "
+        "phrase는 영어 짧은 묘사. kind: track(트랙 박스, 사람이 든 물건·옷), whole(화면 전체, 장면·빛·행동), "
+        "motion(차분 덩어리, YOLO가 못 잡은 움직임), mix(세 종류를 order 순서로 5개씩 번갈아). "
+        "점수는 같은 종류 안 백분위(0~1)다. 정답이 위에 온다는 보장은 없다.",
+        {"phrase": {"type": "string"}, "kind": {"type": "string", "enum": ["track", "whole", "motion", "mix"]},
+         "order": {"type": ["array", "null"], "items": {"type": "string", "enum": list(KINDS)},
+                   "description": "mix일 때 종류 순서. null이면 track, whole, motion"},
+         "videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
+         "name": {"type": "string", "description": "묶음 이름(나중에 이 이름으로 부른다)"}},
+        ["phrase", "kind", "order", "videos", "name"]),
+    _fn("finish", "검색을 끝낸다. 찾은 후보와 이유, 본 범위와 보지 않은 것을 요약한다.",
+        {"status": {"type": "string", "enum": ["candidates", "not_found", "stopped"]},
+         "summary": {"type": "string"},
+         "scene_ids": {"type": "array", "items": {"type": "string"}, "description": "사람에게 보여 줄 장면 번호"}},
+        ["status", "summary", "scene_ids"]),
+]
+
+
+class Workspace:
+    """검색할 영상들과 전처리 캐시를 읽는 곳. 도구 함수는 (결과 글, 상태 변경)을 돌려준다."""
+
+    def __init__(self, videos: list[str], cache: Path = Path("cache"), zones_dir: Path = Path("cache/zones_terra"),
+                 encoder=None, out_dir: Path | None = None):
+        self.videos, self.cache, self.zones_dir = sorted(videos), cache, zones_dir
+        self._encoder, self.out_dir = encoder, out_dir
+        self._indexes: dict[str, ClipIndex] = {}
+        self._probe: dict[str, tuple] = {}
+
+    # --- 영상 정보 ---
+
+    def source(self, video: str) -> Path:
+        return photos.source_of(video, self.cache / "motion")
+
+    def probe(self, video: str) -> tuple[tuple[int, int], float | None]:
+        if video not in self._probe:
+            self._probe[video] = photos.probe(self.source(video))
+        return self._probe[video]
+
+    def _check(self, video: str) -> None:
+        if video not in self.videos:
+            raise ValueError(f"검색 범위에 없는 영상: {video}")
+
+    def overview(self) -> dict:
+        out = []
+        for v in self.videos:
+            item: dict = {"video": v}
+            try:
+                src = self.source(v)
+            except OSError:
+                out.append(item | {"error": "전처리(motion)가 없다"})
+                continue
+            size, dur = self.probe(v)
+            start = start_time_or_none(src)
+            cam = camera_key(src)
+            item |= {"camera": cam, "start": start.isoformat(timespec="seconds") if start else None,
+                     "duration_s": round(dur / 1000, 1) if dur else None, "frame_size": list(size)}
+            sweep = self.cache / "sweep" / f"{v}.json"
+            if sweep.exists():
+                c, still = Counter(), Counter()
+                for _, dets in json.loads(sweep.read_text())["samples"]:
+                    for d in dets:
+                        (still if d[6] else c)[d[0]] += 1
+                item["yolo_2fps_moving"] = dict(c.most_common(8))
+                item["yolo_2fps_static"] = dict(still.most_common(5))
+            zf = self.zones_dir / f"{cam}.json"
+            if zf.exists():
+                item["zones"] = zone_boxes(json.loads(zf.read_text()))
+            item["ready"] = [k for k, p in (("tracks", self.cache / "candidates" / v / "tracks.json"),
+                                            ("clip", self.cache / "clip" / v / "index.json")) if p.exists()]
+            out.append(item)
+        return {"videos": out, "note": "구역은 모델이 붙인 이름이라 틀릴 수 있다. 중요하면 look으로 확인한다."}
+
+    # --- look ---
+
+    def look(self, video: str, at_ms: list[float], mode: str, box: list[int] | None) -> tuple[dict, list[photos.Photo]]:
+        self._check(video)
+        if not at_ms:
+            raise ValueError("at_ms가 비었다")
+        if len(at_ms) > MAX_LOOK:
+            raise ValueError(f"한 번에 {MAX_LOOK}장까지 볼 수 있다: {len(at_ms)}장")
+        size, dur = self.probe(video)
+        if dur is not None and max(at_ms) > dur:
+            raise ValueError(f"영상 길이({dur:.0f}ms)를 넘은 시각이 있다")
+        ps = photos.plan_times(video, at_ms, mode, tuple(box) if box else None, size, self.out_dir)
+        photos.make(ps, self.source)
+        return {"photos": len(ps), "tokens": sum(p.tokens for p in ps),
+                "times_ms": sorted(at_ms), "note": "사진은 이 결과 다음에 붙는다"}, ps
+
+    # --- rank ---
+
+    def index(self, video: str) -> ClipIndex | None:
+        if video not in self._indexes:
+            d = self.cache / "clip" / video
+            if not (d / "index.json").exists():
+                return None
+            self._indexes[video] = load_index(d)
+        return self._indexes[video]
+
+    def encode(self, phrase: str) -> np.ndarray:
+        if self._encoder is None:
+            # 모델은 처음 부를 때 GPU에 올린다
+            from cctv.clip_index import SiglipEncoder
+
+            self._encoder = SiglipEncoder()
+        return self._encoder.texts([phrase])[0]
+
+    def rank(self, phrase: str, kind: str, order: list[str] | None, videos: list[str] | None) -> tuple[list[Scene], list[str]]:
+        """점수 순 장면들과, 색인이 없어 못 본 영상들."""
+        vids = videos or self.videos
+        for v in vids:
+            self._check(v)
+        idx = {v: self.index(v) for v in vids}
+        missing = [v for v, i in idx.items() if i is None]
+        idx = {v: i for v, i in idx.items() if i is not None}
+        if not idx:
+            return [], missing
+        vec = self.encode(phrase)
+        if kind == "mix":
+            lines = {k: ranked(idx, vec, k) for k in (order or [TRACK, WHOLE, MOTION])}
+            return interleave(lines, MIX_TAKE)[:MAX_KEEP], missing
+        return ranked(idx, vec, kind)[:MAX_KEEP], missing
+
+
+def zone_boxes(zone_file: dict) -> list[dict]:
+    """구역마다 이름, 설명, 칸들을 감싼 상자(원본 좌표)."""
+    from cctv.zones import ZoneParams, cell_rect
+
+    cols, rows = zone_file.get("grid", [8, 6])
+    p = ZoneParams(cols=cols, rows=rows)
+    size = tuple(zone_file["frame_size"])
+    out = []
+    for z in zone_file["zones"]:
+        rs = [cell_rect(c, size, p) for c in z["cells"]]
+        box = [min(r[0] for r in rs), min(r[1] for r in rs), max(r[2] for r in rs), max(r[3] for r in rs)]
+        out.append({"name": z["name"], "desc": z.get("desc", ""), "box": box})
+    return out
+
+
+def percentile(x: np.ndarray) -> np.ndarray:
+    r = np.empty(len(x))
+    r[np.argsort(x, kind="stable")] = np.arange(len(x))
+    return r / max(1, len(x) - 1)
+
+
+def ranked(indexes: dict[str, ClipIndex], vec: np.ndarray, kind: str) -> list[Scene]:
+    """한 종류의 표본을 모든 영상에 걸쳐 점수 순으로. 같은 영상에서 NMS_MS 안의 표본은 하나로 친다.
+    트랙은 트랙마다 따로 친다(같은 때 다른 사람)."""
+    if kind not in KINDS:
+        raise ValueError(f"없는 종류: {kind}")
+    rows, sims = [], []
+    for v, ix in indexes.items():
+        ii = [i for i, r in enumerate(ix.rows) if r[1] == kind]
+        if ii:
+            rows += [(v, ix.rows[i]) for i in ii]
+            sims.append(ix.emb[ii] @ np.asarray(vec, np.float32))
+    if not rows:
+        return []
+    s = np.concatenate(sims)
+    pct = percentile(s)
+    picked: dict[tuple, list[float]] = {}
+    out = []
+    for i in np.argsort(-s, kind="stable"):
+        v, r = rows[i]
+        key = (v, r[2] if kind == TRACK else "")
+        near = picked.setdefault(key, [])
+        if any(abs(r[0] - t) < NMS_MS for t in near):
+            continue
+        near.append(r[0])
+        box = None if kind == WHOLE else tuple(int(x) for x in r[3:7])
+        out.append(Scene(v, max(0.0, r[0] - SCENE_HALF_MS), r[0] + SCENE_HALF_MS, box=box,
+                         track=(r[2] or None) if kind == TRACK else None, source=f"clip:{kind}",
+                         extra={"score": round(float(pct[i]), 3), "sim": round(float(s[i]), 4), "at_ms": r[0]}))
+        if len(out) >= MAX_KEEP:
+            break
+    return out
+
+
+def interleave(lines: dict[str, list[Scene]], take: int) -> list[Scene]:
+    """줄 순서대로 take개씩 번갈아 꺼낸다. 이미 꺼낸 장면(같은 번호)은 건너뛴다."""
+    out, seen, pos = [], set(), dict.fromkeys(lines, 0)
+    while True:
+        moved = False
+        for k, line in lines.items():
+            got = 0
+            while got < take and pos[k] < len(line):
+                sc = line[pos[k]]
+                pos[k] += 1
+                if sc.id not in seen:
+                    seen.add(sc.id)
+                    out.append(sc)
+                    got += 1
+                    moved = True
+        if not moved:
+            return out
+
+
+def scene_rows(scenes: list[Scene], limit: int = MAX_SHOW) -> list[dict]:
+    """도구 결과에 적을 장면 줄(짧게)."""
+    rows = []
+    for sc in scenes[:limit]:
+        r = {"id": sc.id, "video": sc.video, "start_ms": round(sc.start_ms), "end_ms": round(sc.end_ms)}
+        if sc.box:
+            r["box"] = list(sc.box)
+        if sc.track:
+            r["track"] = sc.track
+        r |= {k: sc.extra[k] for k in ("score",) if k in sc.extra}
+        rows.append(r)
+    return rows

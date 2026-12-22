@@ -226,6 +226,28 @@ def plan(scene: Scene, step_ms: float = 1000.0, pad_ms: float = 0.0, mode: str =
     return photos
 
 
+def plan_times(video: str, at_ms: list[float], mode: str = "frame", box: tuple | None = None,
+               frame_size: tuple[int, int] = (1920, 1080), out_dir: Path | None = None) -> list[Photo]:
+    """정해진 시각들을 한 장에 담는다(계획 LLM이 화면을 직접 볼 때). crop이면 box를 자른다."""
+    if not at_ms:
+        return []
+    ts = sorted(round(float(t), 1) for t in at_ms)
+    scene = Scene(video, ts[0], ts[-1], box=box)
+    if mode == "crop" and box is None:
+        raise ValueError("crop에는 box가 필요하다")
+    shots = [Shot(t, None, scene.box) if mode == "frame" else Shot(t, scene.box) for t in ts]
+    cell = _fit(*frame_size, FRAME_CELL) if mode == "frame" else _fit(*_crop_size(scene.box), CROP_CELL)
+    out_dir = out_dir or OUT_DIR
+    photos = []
+    for idx, c in _pack([cell] * len(shots)):
+        ss = tuple(shots[i] for i in idx)
+        lay = layout(len(ss), c)
+        key = json.dumps([[x.ms, x.box, x.mark] for x in ss] + [c, lay])
+        name = f"look-{hashlib.sha1(key.encode()).hexdigest()[:12]}.jpg"
+        photos.append(Photo(str(out_dir / video / name), video, scene.id, ss, c, lay))
+    return photos
+
+
 # --- 만들기 (영상을 읽는다) ---
 
 
