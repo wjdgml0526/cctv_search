@@ -39,8 +39,10 @@ CREATE TABLE IF NOT EXISTS budget_raises (
     id          INTEGER PRIMARY KEY,
     search_id   TEXT NOT NULL,
     add_mkrw    INTEGER NOT NULL,
+    key         TEXT,               -- 같은 허락을 두 번 적지 않게(이어 하기)
     at          TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS budget_raises_key ON budget_raises (search_id, key);
 CREATE TABLE IF NOT EXISTS calls (
     id                  INTEGER PRIMARY KEY,
     search_id           TEXT,               -- NULL이면 준비 비용(한도 없음)
@@ -165,15 +167,19 @@ class Ledger:
             (search_id, limit_krw * 1000, now()),
         ))
 
-    def raise_limit(self, search_id: str, add_krw: int = 1000) -> None:
-        """사람이 더 찾기를 허락했을 때만 부른다."""
+    def raise_limit(self, search_id: str, add_krw: int = 1000, key: str | None = None) -> bool:
+        """사람이 더 찾기를 허락했을 때만 부른다. 같은 key로 다시 부르면 올리지 않고 False."""
         def run(c):
+            if key is not None and c.execute("SELECT 1 FROM budget_raises WHERE search_id = ? AND key = ?",
+                                             (search_id, key)).fetchone():
+                return False
             if c.execute("UPDATE budgets SET limit_mkrw = limit_mkrw + ? WHERE search_id = ?",
                          (add_krw * 1000, search_id)).rowcount != 1:
                 raise KeyError(f"한도가 없는 검색: {search_id}")
-            c.execute("INSERT INTO budget_raises (search_id, add_mkrw, at) VALUES (?, ?, ?)",
-                      (search_id, add_krw * 1000, now()))
-        self._tx(run)
+            c.execute("INSERT INTO budget_raises (search_id, add_mkrw, key, at) VALUES (?, ?, ?, ?)",
+                      (search_id, add_krw * 1000, key, now()))
+            return True
+        return self._tx(run)
 
     @staticmethod
     def _used(c, search_id: str) -> int:

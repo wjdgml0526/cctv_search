@@ -15,6 +15,7 @@ from cctv.finder.tools import (
     scene_rows,
     zone_boxes,
 )
+from cctv.track import Track, TrackParams, save_tracks
 
 VIDEO = "2018-03-07.11-10-01.11-15-01.bus.G506"
 OTHER = "2018-03-07.11-15-01.11-20-01.bus.G506"
@@ -51,12 +52,14 @@ def ws(tmp_path):
             [8000, "whole", "", 0, 0, 320, 180], [4000, "motion", "", 1, 1, 9, 9]]
     emb = [[0.9, 0.1, 0], [0.95, 0, 0], [0.5, 0.5, 0], [0.7, 0, 0], [0.1, 0, 0], [0.3, 0, 0]]
     _clip(cache, VIDEO, rows, emb)
+    t1 = Track("t1", "person", 0.9, 0, 4000, True, "", 10, boxes=[(0.0, 0, 0, 40, 80), (2000.0, 100, 50, 140, 130)])
+    save_tracks(cache / "candidates" / VIDEO / "tracks.json", [t1], TrackParams())
     return Workspace([VIDEO, OTHER], cache=cache, zones_dir=zones, encoder=FakeEncoder(), out_dir=tmp_path / "out")
 
 
 def test_tool_schemas_are_strict():
     names = [t["name"] for t in TOOLS]
-    assert names == ["overview", "look", "rank", "finish"]
+    assert names == ["overview", "look", "rank", "judge", "show", "ask", "set_mode", "finish"]
     for t in TOOLS:
         p = t["parameters"]
         assert p["additionalProperties"] is False and set(p["required"]) == set(p["properties"])
@@ -69,7 +72,7 @@ def test_overview_reports_video_zones_and_yolo(ws):
     assert a["duration_s"] == 10.0 and a["frame_size"] == [320, 180]
     assert a["yolo_2fps_moving"] == {"person": 2} and a["yolo_2fps_static"] == {"car": 1}
     assert a["zones"] == [{"name": "문 앞", "desc": "d", "box": [0, 0, 80, 60]}]
-    assert a["ready"] == ["clip"]
+    assert a["ready"] == ["tracks", "clip"]
     assert b == {"video": OTHER, "error": "전처리(motion)가 없다"}
     assert "틀릴 수" in o["note"]
 
@@ -129,3 +132,12 @@ def test_helpers():
     rows = scene_rows([Scene(VIDEO, 0.4, 1000.6, box=(1, 2, 3, 4), track="t", extra={"score": 0.5, "sim": 1})])
     assert rows == [{"id": rows[0]["id"], "video": VIDEO, "start_ms": 0, "end_ms": 1001, "box": [1, 2, 3, 4],
                      "track": "t", "score": 0.5}]
+
+
+def test_scene_photos_follow_the_track_and_fall_back_to_frame(ws):
+    ps = ws.scene_photos(Scene(VIDEO, 0, 2000, box=(0, 0, 10, 10), track="t1"), "crop", 1000)
+    assert [sh.box for p in ps for sh in p.shots] == [(0, 0, 40, 80), (0, 0, 40, 80), (100, 50, 140, 130)]
+    assert all((ws.out_dir / VIDEO / p.path.split("/")[-1]).exists() for p in ps)
+    whole = ws.scene_photos(Scene(VIDEO, 0, 2000), "crop", 50)  # 자를 곳이 없으면 화면 전체, 간격은 200ms 이상
+    assert all(sh.box is None for p in whole for sh in p.shots)
+    assert [sh.ms for p in whole for sh in p.shots][:2] == [0, 200]

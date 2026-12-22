@@ -1,10 +1,12 @@
 """새 검색의 계획 루프(LangGraph): 계획 → 도구 → 계획 … → 끝.
 
-그래프는 두 마디다. plan이 계획 LLM을 한 번 부르고, tools가 그 답의 도구 호출을 실행한다.
+마디는 셋이다. plan이 계획 LLM을 한 번 부르고, tools가 그 답의 도구 호출을 실행하고, ask가 사람에게 묻는다.
 도구 호출이 없거나 finish를 부르면 끝난다. 방법·도구·순서는 LLM이 정하고, 코드는 다음만 강제한다.
-- 비용: 부르기 전에 장부(cost.Ledger)에 최대 비용을 잡는다. 한도를 넘으면 부르지 않고 멈춘다(status=budget).
-  4단계에서 사람에게 더 쓸지 묻는다.
+- 비용: 부르기 전에 장부(cost.Ledger)에 최대 비용을 잡는다(계획 호출도, 판단 호출도). 한도에 걸리면 ask가
+  "장면 N개 확인, M개 남음. 더 찾아볼까요?"라고 묻는다(금액은 사람에게 보이지 않는다). 더 찾으면 한도를
+  RAISE_KRW 올리고, 그만이면 마무리 몫(cost.FINISH_KRW)으로 계획 LLM이 finish를 부르게 한다.
 - 단계 수: MAX_STEPS번 계획하면 멈춘다(status=steps).
+- 묻기는 LangGraph interrupt다. run()이 질문을 돌려주고, 답을 주고 run()을 다시 부르면 이어 간다.
 - 이어 하기: LangGraph 체크포인트(SqliteSaver)가 마디가 끝날 때마다 대화와 장면을 저장한다. 프로세스가 죽으면
   끝난 마디는 다시 하지 않고, 하던 마디를 처음부터 한다. 그때 답을 못 받은 계획 호출은 장부가 잡아 둔 금액으로
   확정한다(recover). 돈이 드는 판단(4단계)은 장부와 별도 저장으로 같은 사진을 두 번 보내지 않게 한다.
@@ -32,15 +34,19 @@ from langchain_core.messages import (
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from langgraph.types import Command, interrupt
 
 from cctv.finder.cost import Ledger, OverBudget
+from cctv.finder.judge import Judge
 from cctv.finder.photos import Scene
-from cctv.finder.tools import TOOLS, Workspace, scene_rows
+from cctv.finder.tools import MAX_JUDGE, TOOLS, Workspace, scene_rows
 
 MODEL = "gpt-6.1-terra"
 MAX_STEPS = 40
 MAX_OUTPUT = 4000  # 계획 호출 하나의 최대 출력(추론 포함)
 OUT_DIR = Path("outputs/finder")
+RAISE_KRW = 1000  # 사람이 더 찾기를 허락할 때마다 올리는 한도
+MAX_FINAL_CALLS = 2  # 그만하기로 한 뒤 마무리 계획 호출 수
 
 SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색 계획자다. 도구를 골라 쓰고, 결과를 보고 계획을 고친다.
 
@@ -52,6 +58,9 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
 - 구역 이름은 모델이 붙인 것이라 틀릴 수 있다. 위치가 중요하면 look으로 화면을 보고 확인한다.
 - rank 점수는 순서를 정하는 단서일 뿐이다. 점수가 높아도 정답이 아닐 수 있고, 낮아도 정답일 수 있다.
 - 장면은 번호(id)로 가리킨다. 도구 결과에 없는 번호를 지어내지 않는다.
+- 처음에 set_mode로 one(하나 찾으면 끝) 또는 all(빠짐없이 확인)을 정한다. 사용자가 바꾸면 따른다.
+- judge는 돈이 든다. 점수 순 위쪽부터 조금씩(예: 10~20장면) 보고, 결과를 보고 다음을 정한다.
+  one이면 그럴듯한 후보가 나오는 대로 show로 보여 주고, 충분하면 finish한다.
 - 사람이 확인하기 전에는 찾았다고 단정하지 않는다. finish의 summary에는 본 범위와 보지 않은 것을 함께 적는다.
 - 사용자에게 보이는 글은 한국어로 쓴다."""
 
@@ -65,11 +74,19 @@ class State(TypedDict, total=False):
     scenes: Annotated[dict, _merge]  # 장면 번호 → Scene.to_dict()
     sets: Annotated[dict, _merge]  # 묶음 이름 → 장면 번호들(순서대로)
     steps: int
-    status: str  # "" 진행 중 / done / answered / budget / steps
+    status: str  # "" 진행 중 / done / answered / stopped / steps
     result: dict
     last_input: int  # 직전 계획 호출의 실제 입력 토큰
     added_tokens: Annotated[int, add]  # 그 뒤에 더한 사진 토큰(어림)
     added_chars: Annotated[int, add]  # 그 뒤에 더한 글자 수
+    verdicts: Annotated[dict, _merge]  # 장면 번호 → {question, answer, reason, at_ms}(마지막 판단)
+    shown: Annotated[dict, _merge]  # 사람에게 보여 준 장면 번호 → 메모
+    mode: str  # one / all / ""(아직)
+    pending: dict | None  # {"kind": "budget"}: ask가 물을 것
+    replies: Annotated[dict, _merge]  # ask 도구 호출 id → 사람의 답
+    asks: int  # 비용을 물은 횟수(한도 올리기를 두 번 적지 않는 열쇠)
+    finishing: bool  # 사람이 그만하기로 했다
+    final_calls: int
 
 
 def make_planner(model: str = MODEL, effort: str = "medium", max_output: int = MAX_OUTPUT):
@@ -122,8 +139,9 @@ def _refused_before_billing(e: Exception) -> bool:
 class Loop:
     def __init__(self, search_id: str, chat, ledger: Ledger, ws: Workspace, model: str = MODEL,
                  out_dir: Path = OUT_DIR, max_steps: int = MAX_STEPS, max_output: int = MAX_OUTPUT,
-                 refused: Callable[[Exception], bool] = _refused_before_billing):
+                 refused: Callable[[Exception], bool] = _refused_before_billing, judge: Judge | None = None):
         self.id, self.chat, self.ledger, self.ws, self.model = search_id, chat, ledger, ws, model
+        self.judge = judge
         self.dir = out_dir / search_id
         self.max_steps, self.max_output, self.refused = max_steps, max_output, refused
 
@@ -145,17 +163,22 @@ class Loop:
     def plan(self, s: State) -> dict:
         if s.get("steps", 0) >= self.max_steps:
             self.trace("stop", reason="steps")
-            return {"status": "steps"}
+            return {"status": "steps", "result": self.fallback(s, "steps")}
+        final = bool(s.get("finishing"))
+        if final and s.get("final_calls", 0) >= MAX_FINAL_CALLS:
+            return {"status": "stopped", "result": self.fallback(s, "stopped")}
         msgs = s["messages"]
         if s.get("last_input"):
             est = s["last_input"] + s.get("added_chars", 0) + s.get("added_tokens", 0)
         else:
             est = _chars(msgs) + len(json.dumps(TOOLS, ensure_ascii=False)) + s.get("added_tokens", 0)
         try:
-            cid = self.ledger.reserve(self.id, "plan", self.model, est, self.max_output)
+            cid = self.ledger.reserve(self.id, "plan", self.model, est, self.max_output, final=final)
         except OverBudget as e:
-            self.trace("stop", reason="budget", need_krw=e.need_krw, left_krw=e.left_krw)
-            return {"status": "budget"}
+            self.trace("stop", reason="budget", need_krw=e.need_krw, left_krw=e.left_krw, final=final)
+            if final:  # 마무리 몫도 모자라다: 계획 LLM 없이 지금까지로 끝낸다
+                return {"status": "stopped", "result": self.fallback(s, "stopped")}
+            return {"pending": {"kind": "budget"}}
         try:
             ai = self.chat.invoke(msgs)
         except Exception as e:
@@ -166,18 +189,19 @@ class Loop:
         krw = self.ledger.settle(cid, u, result="tool_calls" if ai.tool_calls else "text")
         self.trace("plan", step=s.get("steps", 0) + 1, text=ai.text, tool_calls=ai.tool_calls,
                    input_tokens=u["input_tokens"], cached=u["input_tokens_details"]["cached_tokens"],
-                   output_tokens=u["output_tokens"], krw=krw)
+                   output_tokens=u["output_tokens"], krw=krw, final=final)
         return {"messages": [ai], "steps": s.get("steps", 0) + 1, "last_input": u["input_tokens"],
-                "added_tokens": -s.get("added_tokens", 0), "added_chars": -s.get("added_chars", 0)}
+                "added_tokens": -s.get("added_tokens", 0), "added_chars": -s.get("added_chars", 0),
+                "final_calls": s.get("final_calls", 0) + final}
 
     def tools(self, s: State) -> dict:
         ai: AIMessage = s["messages"][-1]
-        out: dict[str, Any] = {"messages": [], "scenes": {}, "sets": {}}
+        out: dict[str, Any] = {"messages": [], "scenes": {}, "sets": {}, "verdicts": {}, "shown": {}}
         images: list = []
         for tc in ai.tool_calls:
             name, args = tc["name"], tc.get("args", {})
             try:
-                content, extra = self._run(name, args, s, out, images)
+                content, extra = self._run(name, args, tc["id"], s, out, images)
             except Exception as e:  # noqa: BLE001  도구 오류는 LLM에게 알려 고치게 한다
                 content, extra = {"error": f"{type(e).__name__}: {e}"}, {}
             out |= extra
@@ -198,7 +222,10 @@ class Loop:
         out["added_chars"] = _chars(out["messages"])
         return out
 
-    def _run(self, name: str, args: dict, s: State, out: dict, images: list) -> tuple[dict, dict]:
+    def _known(self, s: State, out: dict) -> dict:
+        return {**s.get("scenes", {}), **out["scenes"]}
+
+    def _run(self, name: str, args: dict, call_id: str, s: State, out: dict, images: list) -> tuple[dict, dict]:
         if name == "overview":
             return self.ws.overview(), {}
         if name == "look":
@@ -214,8 +241,21 @@ class Loop:
             if missing:
                 res["no_clip_index"] = missing
             return res, {}
+        if name == "judge":
+            return self._judge(args, s, out), {}
+        if name == "show":
+            known = self._known(s, out)
+            ids = [i for i in args.get("scene_ids", []) if i in known]
+            out["shown"] |= dict.fromkeys(ids, args.get("note", ""))
+            return {"shown": len(ids), "unknown_ids": [i for i in args.get("scene_ids", []) if i not in known]}, {}
+        if name == "ask":
+            return {"answer": s.get("replies", {}).get(call_id, "")}, {}
+        if name == "set_mode":
+            if args["mode"] not in ("one", "all"):
+                raise ValueError(f"없는 방식: {args['mode']}")
+            return {"mode": args["mode"]}, {"mode": args["mode"]}
         if name == "finish":
-            known = {**s.get("scenes", {}), **out["scenes"]}
+            known = self._known(s, out)
             ids = [i for i in args.get("scene_ids", []) if i in known]
             unknown = [i for i in args.get("scene_ids", []) if i not in known]
             result = {"status": args["status"], "summary": args.get("summary", ""), "scene_ids": ids,
@@ -225,32 +265,168 @@ class Loop:
             return {"ok": True, "unknown_ids": unknown}, {"status": "done", "result": result}
         raise ValueError(f"없는 도구: {name}")
 
-    # --- 그래프 ---
+    def _judge(self, args: dict, s: State, out: dict) -> dict:
+        if self.judge is None:
+            raise RuntimeError("판단 모델이 없다")
+        q = args["question"].strip()
+        if not q:
+            raise ValueError("question이 비었다")
+        known = self._known(s, out)
+        if args.get("scene_ids"):
+            ids = list(args["scene_ids"])
+        elif args.get("set"):
+            sets = {**s.get("sets", {}), **out["sets"]}
+            if args["set"] not in sets:
+                raise ValueError(f"없는 묶음: {args['set']} (있는 것: {sorted(sets)})")
+            ids = sets[args["set"]]
+        else:
+            raise ValueError("set이나 scene_ids가 필요하다")
+        unknown = [i for i in ids if i not in known]
+        verdicts = {**s.get("verdicts", {}), **out["verdicts"]}
+        todo = [i for i in ids if i in known and verdicts.get(i, {}).get("question") != q]
+        limit = max(1, min(int(args.get("limit") or 20), MAX_JUDGE))
+        pick, rest = todo[:limit], todo[limit:]
+        items = [(sc, self.ws.scene_photos(sc, args.get("mode", "crop"), float(args.get("step_ms") or 500)))
+                 for sc in (Scene.from_dict(known[i]) for i in pick)]
+        jr = self.judge.run(items, q)
+        rows, no, errors = [], [], []
+        for v in jr.verdicts:
+            if v.answer == "error":
+                errors.append({"id": v.scene_id, "error": v.reason})
+                continue
+            out["verdicts"][v.scene_id] = {"question": q, "answer": v.answer, "reason": v.reason, "at_ms": v.at_ms}
+            if v.answer == "no":
+                no.append(v.scene_id)
+            else:
+                rows.append({"id": v.scene_id, "answer": v.answer, "reason": v.reason, "at_ms": v.at_ms})
+        res = {"question": q, "judged": len(jr.verdicts) - len(errors),
+               "reused": sum(v.cached for v in jr.verdicts), "yes_or_unsure": rows, "no_ids": no,
+               "not_judged_yet": len(rest) + len(jr.skipped)}
+        if errors:
+            res["errors"] = errors
+        if unknown:
+            res["unknown_ids"] = unknown
+        if jr.budget_hit:
+            res["stopped"] = f"비용 한도에 걸려 {len(jr.skipped)}장면은 보내지 않았다. 사람에게 더 쓸지 묻는다."
+            out["pending"] = {"kind": "budget"}
+        return res
+
+    def ask(self, s: State) -> dict:
+        """사람에게 묻는다. interrupt 앞에는 부작용이 없어야 한다(이어 할 때 이 마디가 처음부터 다시 돈다)."""
+        if (s.get("pending") or {}).get("kind") == "budget":
+            reply = interrupt({"kind": "budget", "message": self.budget_question(s), "options": ["더 찾기", "그만"],
+                               "mode": s.get("mode", "")})
+            n = s.get("asks", 0) + 1
+            upd: dict[str, Any] = {"pending": None, "asks": n}
+            note = self._mode_note(reply, s)
+            if note:
+                upd["mode"] = reply["mode"]
+            if reply.get("more"):
+                self.ledger.raise_limit(self.id, RAISE_KRW, key=f"ask{n}")
+                self.trace("raise", add_krw=RAISE_KRW, ask=n)
+                msg = f"사용자가 더 찾기를 허락해 비용 한도가 {RAISE_KRW}원 늘었다. 계속한다."
+            else:
+                self.trace("stop", reason="user", ask=n)
+                upd["finishing"] = True
+                msg = "사용자가 여기서 그만하기로 했다. 더 보지 말고 지금까지 본 것으로 finish를 불러 정리하라."
+            text = msg + (f"\n{note}" if note else "")
+            upd["messages"] = [HumanMessage(text)]
+            upd["added_chars"] = len(text)
+            return upd
+        tc = self._open_ask(s)
+        args = tc.get("args", {})
+        reply = interrupt({"kind": "question", "message": args.get("question", ""), "options": args.get("options"),
+                           "mode": s.get("mode", "")})
+        answer = str(reply.get("answer", ""))
+        note = self._mode_note(reply, s)
+        if note:
+            answer += f"\n({note})"
+        upd = {"replies": {tc["id"]: answer}}
+        if note:
+            upd["mode"] = reply["mode"]
+        return upd
 
     @staticmethod
-    def _after_plan(s: State) -> str:
+    def _mode_note(reply: dict, s: State) -> str:
+        m = reply.get("mode")
+        if m in ("one", "all") and m != s.get("mode"):
+            return f"사용자가 검색 방식을 {'하나 찾기(one)' if m == 'one' else '끝까지 확인(all)'}로 바꿨다."
+        return ""
+
+    @staticmethod
+    def budget_question(s: State) -> str:
+        """사람에게 보이는 비용 질문. 금액은 넣지 않는다."""
+        judged = set(s.get("verdicts", {}))
+        listed = {i for ids in s.get("sets", {}).values() for i in ids}
+        left = len(listed - judged)
+        return f"장면 {len(judged)}개 확인, {left}개 남음. 더 찾아볼까요?" if left else \
+            f"장면 {len(judged)}개 확인. 더 찾아볼까요?"
+
+    @staticmethod
+    def _open_ask(s: State) -> dict | None:
+        """마지막 계획 답의 ask 호출 중 아직 답을 받지 않은 첫 것."""
+        last = s["messages"][-1]
+        if not isinstance(last, AIMessage):
+            return None
+        done = s.get("replies", {})
+        return next((tc for tc in last.tool_calls if tc["name"] == "ask" and tc["id"] not in done), None)
+
+    def fallback(self, s: State, status: str) -> dict:
+        """계획 LLM이 finish를 못 부르고 끝날 때의 결과: 보여 준 장면과 yes 판단 장면."""
+        known = s.get("scenes", {})
+        ids = list(s.get("shown", {}))
+        ids += [i for i, v in s.get("verdicts", {}).items() if v.get("answer") == "yes" and i not in ids]
+        ids = [i for i in ids if i in known]
+        return {"status": status, "summary": "", "scene_ids": ids, "scenes": [known[i] for i in ids]}
+
+    # --- 그래프 ---
+
+    def _after_plan(self, s: State) -> str:
         if s.get("status"):
             return END
-        return "tools" if s["messages"][-1].tool_calls else "answered"
+        if s.get("pending"):
+            return "ask"
+        last = s["messages"][-1]
+        if not isinstance(last, AIMessage) or not last.tool_calls:
+            return "answered"
+        return "ask" if self._open_ask(s) else "tools"
+
+    def _after_tools(self, s: State) -> str:
+        if s.get("status"):
+            return END
+        return "ask" if s.get("pending") else "plan"
+
+    def _after_ask(self, s: State) -> str:
+        if s.get("pending"):
+            return "ask"
+        last = s["messages"][-1]
+        if isinstance(last, AIMessage) and last.tool_calls:
+            return "ask" if self._open_ask(s) else "tools"
+        return "plan"
 
     def answered(self, s: State) -> dict:
         """도구 없이 글로만 답했다: 그 글을 결과로 두고 끝낸다."""
-        return {"status": "answered", "result": {"status": "answered", "summary": s["messages"][-1].text}}
+        r = self.fallback(s, "answered") | {"summary": s["messages"][-1].text}
+        return {"status": "answered", "result": r}
 
     def build(self, checkpointer):
         g = StateGraph(State)
         g.add_node("plan", self.plan)
         g.add_node("tools", self.tools)
+        g.add_node("ask", self.ask)
         g.add_node("answered", self.answered)
         g.add_edge(START, "plan")
-        g.add_conditional_edges("plan", self._after_plan, ["tools", "answered", END])
-        g.add_conditional_edges("tools", lambda s: END if s.get("status") else "plan", ["plan", END])
+        g.add_conditional_edges("plan", self._after_plan, ["tools", "ask", "answered", END])
+        g.add_conditional_edges("tools", self._after_tools, ["plan", "ask", END])
+        g.add_conditional_edges("ask", self._after_ask, ["plan", "tools", "ask"])
         g.add_edge("answered", END)
         return g.compile(checkpointer=checkpointer)
 
 
-def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None) -> dict:
-    """처음이면 시작하고, 이미 있으면 멈춘 곳에서 이어 간다. 끝난 상태(값)를 돌려준다."""
+def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, reply: dict | None = None) -> dict:
+    """처음이면 시작하고, 이미 있으면 멈춘 곳에서 이어 간다. 사람에게 물을 것이 생기면 멈추고
+    상태 값에 "question"(interrupt 내용)을 담아 돌려준다. 그 답은 reply로 주고 다시 부른다.
+    reply: 비용 질문이면 {"more": bool}, ask 도구면 {"answer": str}. 둘 다 "mode"(one/all)를 더할 수 있다."""
     from langsmith import tracing_context
 
     loop.ledger.open_search(loop.id, limit_krw)
@@ -259,17 +435,26 @@ def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None) 
         loop.trace("recover", lost_calls=lost)
     loop.dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db or loop.dir / "graph.sqlite", check_same_thread=False)
-    config = {"configurable": {"thread_id": loop.id}, "recursion_limit": 4 * loop.max_steps + 10}
+    config = {"configurable": {"thread_id": loop.id}, "recursion_limit": 6 * loop.max_steps + 10}
     try:
         app = loop.build(SqliteSaver(conn))
         snap = app.get_state(config)
         with tracing_context(enabled=False):
             if not snap.values:
-                app.invoke({"messages": first_messages(prompt, limit_krw), "steps": 0, "status": ""},
+                app.invoke({"messages": first_messages(prompt, limit_krw), "steps": 0, "status": "", "mode": ""},
                            config, durability="sync")
+            elif snap.interrupts:
+                if reply is None:
+                    raise ValueError("사람의 답을 기다리는 검색이다(reply 필요)")
+                loop.trace("reply", reply=reply)
+                app.invoke(Command(resume=reply), config, durability="sync")
             elif snap.next:
                 app.invoke(None, config, durability="sync")
-        return app.get_state(config).values
+        snap = app.get_state(config)
+        values = dict(snap.values)
+        if snap.interrupts:
+            values["question"] = snap.interrupts[0].value
+        return values
     finally:
         conn.close()
 

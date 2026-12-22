@@ -131,6 +131,13 @@ def test_raise_limit_needs_an_open_search_and_is_logged(led):
         led.raise_limit("nope")
 
 
+def test_raise_limit_with_a_key_happens_once(led):
+    assert led.raise_limit("s1", 1000, key="ask1") is True
+    assert led.raise_limit("s1", 1000, key="ask1") is False  # 이어 하기로 같은 허락이 다시 와도
+    assert led.raise_limit("s1", 1000, key="ask2") is True
+    assert led.summary("s1")["limit_krw"] == 2100
+
+
 def test_prep_cost_has_no_limit_and_unknown_search_is_refused(led):
     cid = led.reserve(None, "zones", M, 200_000, 10_000)
     led.settle(cid, usage(inp=5_000, out=500))

@@ -31,3 +31,4 @@ weights/
 
 # 웹·작업자 DB(app/db.py)
 data/
+nohup.out

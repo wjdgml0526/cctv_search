@@ -5,6 +5,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from cctv.finder.cost import Ledger
+from cctv.finder.judge import Answers, Judge
 from cctv.finder.loop import Loop, run, scenes_of, usage_from
 from tests.test_finder_tools import VIDEO, ws  # noqa: F401  (픽스처)
 
@@ -122,12 +123,127 @@ def test_api_error_is_recorded_and_raised(tmp_path, led, ws):  # noqa: F811
     assert s["pending"] == 0 and s["spent_krw"] == 0  # 청구 전 거절: 예약을 푼다
 
 
-def test_budget_stops_before_calling(tmp_path, led, ws):  # noqa: F811
+def _over_budget_first(chat_rest):
     # 한도 80원(남김 50원 → 쓸 수 있는 30원). 첫 호출 예약 약 24원, 실제 16원 → 두 번째 예약이 넘친다
-    chat = FakeChat([ai(("overview", {}), inp=1000, out=3000), ai(text="안 불려야 한다")])
-    v = run(make(chat, led, ws, tmp_path), "x", limit_krw=80)
-    assert v["status"] == "budget" and len(chat.seen) == 1
-    assert led.summary("s1")["calls"] == 1
+    return FakeChat([ai(("overview", {}), inp=1000, out=3000), *chat_rest])
+
+
+def test_budget_asks_without_money_and_raises_once(tmp_path, led, ws):  # noqa: F811
+    chat = _over_budget_first([ai(("finish", {"status": "not_found", "summary": "없다", "scene_ids": []}))])
+    loop = make(chat, led, ws, tmp_path)
+    v = run(loop, "x", limit_krw=80)
+    q = v["question"]
+    assert q["kind"] == "budget" and q["message"] == "장면 0개 확인. 더 찾아볼까요?" and "원" not in q["message"]
+    assert len(chat.seen) == 1 and not v.get("status")
+    with pytest.raises(ValueError, match="reply"):
+        run(loop, "x")
+    v = run(loop, "x", reply={"more": True})
+    assert v["status"] == "done" and len(chat.seen) == 2
+    assert "한도가 1000원 늘었다" in chat.seen[1][-1].content
+    assert led.summary("s1")["limit_krw"] == 1080
+    assert led.con.execute("SELECT COUNT(*) FROM budget_raises").fetchone()[0] == 1
+
+
+def test_budget_stop_lets_the_planner_finish_from_the_reserve(tmp_path, led, ws):  # noqa: F811
+    chat = _over_budget_first([ai(("finish", {"status": "stopped", "summary": "그만", "scene_ids": []}))])
+    loop = make(chat, led, ws, tmp_path)
+    run(loop, "x", limit_krw=80)
+    v = run(loop, "x", reply={"more": False, "mode": "all"})
+    assert v["status"] == "done" and v["result"]["status"] == "stopped" and v["mode"] == "all"
+    last = chat.seen[1][-1].content
+    assert "그만하기로" in last and "끝까지 확인" in last
+    assert led.summary("s1")["limit_krw"] == 80  # 올리지 않았다
+
+
+def test_stop_without_reserve_left_ends_with_what_was_found(tmp_path, led, ws):  # noqa: F811
+    chat = FakeChat([ai(("overview", {}), inp=1000, out=12000)])  # 실제 61원: 마무리 몫까지 거의 썼다
+    loop = make(chat, led, ws, tmp_path)
+    v = run(loop, "x", limit_krw=80)
+    assert v["question"]["kind"] == "budget"
+    v = run(loop, "x", reply={"more": False})
+    assert v["status"] == "stopped" and v["result"]["scene_ids"] == [] and len(chat.seen) == 1
+
+
+def judge_of(tmp_path, led, answer=lambda photos: "yes", crash_on=None, out=50):
+    calls = []
+
+    def fn(question, photos):
+        calls.append(photos[0].scene)
+        if crash_on is not None and len(calls) == crash_on:
+            raise Crash()
+        return {"answer": answer(photos), "reason": "상자를 들었다", "at_ms": None}, {
+            "input_tokens": 800, "output_tokens": out, "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0}}
+    return Judge("s1", fn, led, Answers(tmp_path / "answers.sqlite"), workers=1), calls
+
+
+RANK = ("rank", {"phrase": "person", "kind": "track", "order": None, "videos": None, "name": "people"})
+
+
+def JUDGE(limit=2, q="상자를 드나?"):
+    return ("judge", {"question": q, "set": "people", "scene_ids": None, "limit": limit, "mode": "crop", "step_ms": 1000})
+
+
+def test_judge_show_and_finish(tmp_path, led, ws):  # noqa: F811
+    judge, calls = judge_of(tmp_path, led)
+    scenes, _ = ws.rank("person", "track", None, None)
+    a, b = scenes[0].id, scenes[1].id
+    chat = FakeChat([ai(("set_mode", {"mode": "one", "reason": "하나면 된다"}), RANK), ai(JUDGE(1)),
+                     ai(JUDGE(5)), ai(("show", {"scene_ids": [a, "zzz"], "note": "상자"})),
+                     ai(("finish", {"status": "candidates", "summary": "a", "scene_ids": [a]}))])
+    v = run(make(chat, led, ws, tmp_path, judge=judge), "상자 든 사람")
+    assert v["status"] == "done" and v["mode"] == "one"
+    assert calls == [a, b]  # 두 번째 judge는 이미 본 a를 건너뛴다
+    assert set(v["verdicts"]) == {a, b} and v["verdicts"][a]["answer"] == "yes"
+    assert v["shown"] == {a: "상자"}
+    res = json.loads(next(m for m in reversed(chat.seen[2]) if isinstance(m, ToolMessage)).content.split("\n")[0])
+    assert res["judged"] == 1 and res["yes_or_unsure"][0]["id"] == a and res["not_judged_yet"] == 1
+    show = json.loads(next(m for m in reversed(chat.seen[4]) if isinstance(m, ToolMessage)).content.split("\n")[0])
+    assert show == {"shown": 1, "unknown_ids": ["zzz"]}
+    assert Loop.budget_question(v) == "장면 2개 확인. 더 찾아볼까요?"
+    assert led.summary("s1")["photos"] >= 2
+
+
+def test_judge_budget_hit_asks_then_continues(tmp_path, led, ws):  # noqa: F811
+    judge, calls = judge_of(tmp_path, led, out=3000)
+    chat = FakeChat([ai(RANK, inp=100, out=100), ai(JUDGE(2), inp=100, out=100),
+                     ai(("finish", {"status": "candidates", "summary": "", "scene_ids": []}), inp=100, out=100)])
+    loop = make(chat, led, ws, tmp_path, judge=judge, max_output=1000)
+    # 계획 실제 0.6원씩, 판단 예약 약 8.3원·실제 15.8원. 한도 72원 → 쓸 수 있는 22원: 판단은 하나만
+    v = run(loop, "x", limit_krw=72)
+    assert v["question"]["kind"] == "budget" and len(calls) == 1
+    assert v["question"]["message"] == "장면 1개 확인, 1개 남음. 더 찾아볼까요?"
+    assert len(chat.seen) == 2  # 묻기 전에는 계획 LLM을 다시 부르지 않는다
+    v = run(loop, "x", reply={"more": True})
+    assert v["status"] == "done"
+    tm = json.loads(next(m for m in chat.seen[2] if isinstance(m, ToolMessage) and m.name == "judge").content
+                    .split("\n")[0])
+    assert "한도" in tm["stopped"]
+
+
+def test_ask_tool_waits_for_the_answer(tmp_path, led, ws):  # noqa: F811
+    chat = FakeChat([ai(("ask", {"question": "어느 문?", "options": ["정문", "후문"]}), ("overview", {})),
+                     ai(text="끝")])
+    loop = make(chat, led, ws, tmp_path)
+    v = run(loop, "x")
+    assert v["question"] == {"kind": "question", "message": "어느 문?", "options": ["정문", "후문"], "mode": ""}
+    v = run(loop, "x", reply={"answer": "정문", "mode": "one"})
+    assert v["status"] == "answered" and v["mode"] == "one"
+    tms = {m.name: m.content for m in chat.seen[1] if isinstance(m, ToolMessage)}
+    assert tms.keys() == {"ask", "overview"} and "정문" in tms["ask"] and "하나 찾기" in tms["ask"]
+
+
+def test_crash_during_judge_does_not_resend(tmp_path, led, ws):  # noqa: F811
+    judge, calls = judge_of(tmp_path, led, crash_on=2)
+    chat = FakeChat([ai(RANK), ai(JUDGE(2)), ai(("finish", {"status": "not_found", "summary": "", "scene_ids": []}))])
+    loop = make(chat, led, ws, tmp_path, judge=judge)
+    with pytest.raises(Crash):
+        run(loop, "x")
+    assert len(calls) == 2 and led.summary("s1")["pending"] == 1
+    v = run(loop, "x")
+    assert v["status"] == "done"
+    assert len(calls) == 3 and calls[2] == calls[1]  # 첫 장면은 저장한 답을 쓰고, 죽은 장면만 다시 보냈다
+    assert len(chat.seen) == 3 and led.summary("s1")["pending"] == 0
 
 
 def test_step_limit(tmp_path, led, ws):  # noqa: F811

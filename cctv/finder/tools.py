@@ -1,6 +1,6 @@
-"""새 검색에서 계획 LLM이 부르는 도구(3단계: overview, look, rank, finish).
+"""새 검색에서 계획 LLM이 부르는 도구: overview, look, rank, judge, show, ask, set_mode, finish.
 
-도구는 돈이 들지 않는다. look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다(loop가 센다).
+judge만 따로 LLM을 불러 돈이 든다(judge.py). look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다.
 도구 결과는 계획 LLM이 읽을 짧은 글(JSON)이고, 장면은 번호로 넘긴다. 장면 전체는 루프 상태에 쌓아 두고
 이름 붙은 묶음(set)으로 다시 부른다. 예전 검색 코드(tools, rank, clip_rank, search)는 쓰지 않는다.
 """
@@ -14,6 +14,7 @@ import numpy as np
 from cctv.clip_index import KINDS, MOTION, TRACK, WHOLE, ClipIndex, load_index
 from cctv.finder import photos
 from cctv.finder.photos import Scene
+from cctv.track import load_tracks
 from cctv.video import camera_key, start_time_or_none
 
 MAX_LOOK = 8  # look 한 번에 볼 시각 수
@@ -22,6 +23,8 @@ MAX_KEEP = 300  # 묶음에 담아 두는 장면 수
 SCENE_HALF_MS = 1000.0  # CLIP 표본 하나를 장면으로 만들 때 앞뒤 길이
 NMS_MS = 4000.0  # 같은 영상·같은 종류에서 이보다 가까운 표본은 같은 장면으로 본다
 MIX_TAKE = 5  # mix: 종류마다 번갈아 꺼낼 장수
+MAX_JUDGE = 40  # judge 한 번에 볼 장면 수
+MAX_SHOTS = 12  # judge 장면 하나의 칸 수
 
 
 def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
@@ -49,6 +52,25 @@ TOOLS = [
          "videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
          "name": {"type": "string", "description": "묶음 이름(나중에 이 이름으로 부른다)"}},
         ["phrase", "kind", "order", "videos", "name"]),
+    _fn("judge", "장면마다 사진을 만들어 판단 LLM에게 질문의 답(yes/no/unsure와 이유)을 받는다. 돈이 든다: "
+        "장면 하나에 사진 1~3장(약 650~2000토큰)과 판단 출력. 같은 질문으로 이미 본 장면은 다시 보내지 않는다. "
+        "한 번에 40장면까지. 비용 한도에 걸리면 남은 장면은 보지 않고 멈춘다.",
+        {"question": {"type": "string", "description": "사진만 보고 답할 수 있는 구체적인 질문(한국어)"},
+         "set": {"type": ["string", "null"], "description": "이 묶음에서 아직 이 질문으로 안 본 장면을 순서대로"},
+         "scene_ids": {"type": ["array", "null"], "items": {"type": "string"}, "description": "set 대신 장면 번호"},
+         "limit": {"type": "integer", "description": "볼 장면 수(1~40)"},
+         "mode": {"type": "string", "enum": ["crop", "frame"],
+                  "description": "crop: 대상만 크게(물건·옷), frame: 화면 전체에 대상 표시(위치·행동)"},
+         "step_ms": {"type": "number", "description": "칸 사이 간격 ms(200~2000). 짧은 동작은 짧게"}},
+        ["question", "set", "scene_ids", "limit", "mode", "step_ms"]),
+    _fn("show", "후보 장면을 지금 사람에게 보여 준다(검색은 계속된다). 하나 찾기에서 그럴듯한 후보가 나오면 바로 쓴다.",
+        {"scene_ids": {"type": "array", "items": {"type": "string"}}, "note": {"type": "string"}},
+        ["scene_ids", "note"]),
+    _fn("ask", "사람에게 묻고 답을 기다린다. 요청이 모호해 결과가 크게 달라질 때만 쓴다. 비용은 묻지 않는다(코드가 묻는다).",
+        {"question": {"type": "string"}, "options": {"type": ["array", "null"], "items": {"type": "string"}}},
+        ["question", "options"]),
+    _fn("set_mode", "검색 방식을 정한다. one: 하나 찾으면 끝, all: 빠짐없이 확인. 처음에 한 번 정하고, 사용자가 바꾸면 따른다.",
+        {"mode": {"type": "string", "enum": ["one", "all"]}, "reason": {"type": "string"}}, ["mode", "reason"]),
     _fn("finish", "검색을 끝낸다. 찾은 후보와 이유, 본 범위와 보지 않은 것을 요약한다.",
         {"status": {"type": "string", "enum": ["candidates", "not_found", "stopped"]},
          "summary": {"type": "string"},
@@ -66,6 +88,7 @@ class Workspace:
         self._encoder, self.out_dir = encoder, out_dir
         self._indexes: dict[str, ClipIndex] = {}
         self._probe: dict[str, tuple] = {}
+        self._tracks: dict[str, dict] = {}
 
     # --- 영상 정보 ---
 
@@ -126,6 +149,25 @@ class Workspace:
         photos.make(ps, self.source)
         return {"photos": len(ps), "tokens": sum(p.tokens for p in ps),
                 "times_ms": sorted(at_ms), "note": "사진은 이 결과 다음에 붙는다"}, ps
+
+    # --- judge ---
+
+    def track_boxes(self, video: str) -> dict[str, list]:
+        if video not in self._tracks:
+            f = self.cache / "candidates" / video / "tracks.json"
+            self._tracks[video] = {t.id: t.boxes for t in load_tracks(f)} if f.exists() else {}
+        return self._tracks[video]
+
+    def scene_photos(self, scene: Scene, mode: str, step_ms: float) -> list[photos.Photo]:
+        """judge에 보낼 장면 사진을 만든다. 트랙 장면은 트랙 박스를 따라간다. 자를 곳이 없으면 화면 전체로."""
+        self._check(scene.video)
+        size, dur = self.probe(scene.video)
+        boxes = self.track_boxes(scene.video).get(scene.track) if scene.track else None
+        if mode == "crop" and scene.box is None and not boxes:
+            mode = "frame"
+        ps = photos.plan(scene, max(200.0, min(2000.0, step_ms)), 0.0, mode, boxes, MAX_SHOTS, dur, size, self.out_dir)
+        photos.make(ps, self.source)
+        return ps
 
     # --- rank ---
 
