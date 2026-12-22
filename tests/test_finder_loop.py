@@ -76,7 +76,7 @@ def test_full_search_overview_look_rank_finish(tmp_path, led, ws):  # noqa: F811
     # 두 번째 호출에는 overview 결과가, 세 번째 호출에는 사진이 들어갔다
     second, third = chat.seen[1], chat.seen[2]
     tool_msgs = [m for m in second if isinstance(m, ToolMessage)]
-    assert tool_msgs[0].name == "overview" and "[비용]" in tool_msgs[0].content
+    assert tool_msgs[0].name == "overview" and "[비용]" not in tool_msgs[0].content  # 금액은 계획 LLM에게도 안 보낸다
     img = [m for m in third if isinstance(m, HumanMessage) and isinstance(m.content, list)]
     assert len(img) == 1 and img[0].content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     rank_msg = next(m for m in third if isinstance(m, ToolMessage) and m.name == "rank")
@@ -104,9 +104,9 @@ def test_resume_after_crash_does_not_redo_finished_steps(tmp_path, led, ws):  # 
     with pytest.raises(Crash):
         run(loop, "x")
     assert led.summary("s1")["pending"] == 1  # 답을 못 받은 호출
-    chat.script = [ai(("finish", {"status": "not_found", "summary": "없다", "scene_ids": []}))]
+    chat.script = [ai(text="못 찾았다")]
     v = run(loop, "x")
-    assert v["status"] == "done" and v["result"]["status"] == "not_found"
+    assert v["status"] == "answered"
     assert len(chat.seen) == 3  # overview 호출은 다시 하지 않았다
     assert any(isinstance(m, ToolMessage) and m.name == "overview" for m in chat.seen[2])
     s = led.summary("s1")
@@ -129,7 +129,7 @@ def _over_budget_first(chat_rest):
 
 
 def test_budget_asks_without_money_and_raises_once(tmp_path, led, ws):  # noqa: F811
-    chat = _over_budget_first([ai(("finish", {"status": "not_found", "summary": "없다", "scene_ids": []}))])
+    chat = _over_budget_first([ai(text="없다")])
     loop = make(chat, led, ws, tmp_path)
     v = run(loop, "x", limit_krw=90)
     q = v["question"]
@@ -138,7 +138,7 @@ def test_budget_asks_without_money_and_raises_once(tmp_path, led, ws):  # noqa: 
     with pytest.raises(ValueError, match="reply"):
         run(loop, "x")
     v = run(loop, "x", reply={"more": True})
-    assert v["status"] == "done" and len(chat.seen) == 2
+    assert v["status"] == "answered" and len(chat.seen) == 2
     assert "한도가 1000원 늘었다" in chat.seen[1][-1].content
     assert led.summary("s1")["limit_krw"] == 1090
     assert led.con.execute("SELECT COUNT(*) FROM budget_raises").fetchone()[0] == 1
@@ -207,7 +207,7 @@ def test_judge_show_and_finish(tmp_path, led, ws):  # noqa: F811
 def test_judge_budget_hit_asks_then_continues(tmp_path, led, ws):  # noqa: F811
     judge, calls = judge_of(tmp_path, led, out=3000)
     chat = FakeChat([ai(RANK, inp=100, out=100), ai(JUDGE(2), inp=100, out=100),
-                     ai(("finish", {"status": "candidates", "summary": "", "scene_ids": []}), inp=100, out=100)])
+                     ai(text="끝", inp=100, out=100)])
     loop = make(chat, led, ws, tmp_path, judge=judge, max_output=1000)
     # 계획 실제 0.6원씩, 판단 예약 약 8.3원·실제 15.8원. 한도 72원 → 쓸 수 있는 22원: 판단은 하나만
     v = run(loop, "x", limit_krw=72)
@@ -215,7 +215,7 @@ def test_judge_budget_hit_asks_then_continues(tmp_path, led, ws):  # noqa: F811
     assert v["question"]["message"] == "장면 1개 확인, 1개 남음. 더 찾아볼까요?"
     assert len(chat.seen) == 2  # 묻기 전에는 계획 LLM을 다시 부르지 않는다
     v = run(loop, "x", reply={"more": True})
-    assert v["status"] == "done"
+    assert v["status"] == "answered"
     tm = json.loads(next(m for m in chat.seen[2] if isinstance(m, ToolMessage) and m.name == "judge").content
                     .split("\n")[0])
     assert "한도" in tm["stopped"]
@@ -235,13 +235,13 @@ def test_ask_tool_waits_for_the_answer(tmp_path, led, ws):  # noqa: F811
 
 def test_crash_during_judge_does_not_resend(tmp_path, led, ws):  # noqa: F811
     judge, calls = judge_of(tmp_path, led, crash_on=2)
-    chat = FakeChat([ai(RANK), ai(JUDGE(2)), ai(("finish", {"status": "not_found", "summary": "", "scene_ids": []}))])
+    chat = FakeChat([ai(RANK), ai(JUDGE(2)), ai(text="끝")])
     loop = make(chat, led, ws, tmp_path, judge=judge)
     with pytest.raises(Crash):
         run(loop, "x")
     assert len(calls) == 2 and led.summary("s1")["pending"] == 1
     v = run(loop, "x")
-    assert v["status"] == "done"
+    assert v["status"] == "answered"
     assert len(calls) == 3 and calls[2] == calls[1]  # 첫 장면은 저장한 답을 쓰고, 죽은 장면만 다시 보냈다
     assert len(chat.seen) == 3 and led.summary("s1")["pending"] == 0
 
@@ -341,9 +341,13 @@ def test_check_all_refuses_finish_until_the_scope_is_covered(tmp_path, led, ws):
         ai(("judge", {"question": gaps_q, "set": "gaps", "scene_ids": None, "limit": 40, "mode": "frame",
                       "step_ms": 1000})),
         ai(("coverage", {})),
+        ai(fin),  # 기준은 채웠다: 그래도 못 찾았으니 먼저 묻는다
         ai(fin),
     ])
-    v = run(make(chat, led, ws, tmp_path, judge=judge), "무거운 물건 든 사람 전부")
+    loop = make(chat, led, ws, tmp_path, judge=judge)
+    v = run(loop, "무거운 물건 든 사람 전부")
+    assert v["question"]["message"] == "장면 4개 확인. 아직 못 찾았어요. 더 찾아볼까요?"
+    v = run(loop, "x", reply={"more": False})
     assert v["status"] == "done" and v["mode"] == "all"
     scope_res = json.loads(tool_result(chat, 1, "set_scope"))
     assert scope_res["scope"]["sets"] == ["people"] and len(scope_res["coverage"]["missing"]) == 2
@@ -359,9 +363,11 @@ def test_check_all_refuses_finish_until_the_scope_is_covered(tmp_path, led, ws):
 
 
 def test_check_all_can_always_stop_with_partial_coverage(tmp_path, led, ws):  # noqa: F811
-    chat = FakeChat([ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, SCOPE()),
-                     ai(("finish", {"status": "stopped", "summary": "여기까지만 봤다", "scene_ids": []}))])
-    v = run(make(chat, led, ws, tmp_path), "x")
+    stop = ("finish", {"status": "stopped", "summary": "여기까지만 봤다", "scene_ids": []})
+    chat = FakeChat([ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, SCOPE()), ai(stop), ai(stop)])
+    loop = make(chat, led, ws, tmp_path)
+    assert run(loop, "x")["question"]["kind"] == "budget"  # 멈추기 전에도 묻는다
+    v = run(loop, "x", reply={"more": False})
     assert v["result"]["status"] == "stopped" and len(v["result"]["coverage"]["missing"]) == 2
 
 
@@ -446,3 +452,43 @@ def test_inbox_mode_change_is_a_note_and_changes_the_mode(tmp_path, led, ws):  #
     v = run(loop, "상자", reply={"answer": "예"})
     assert v["mode"] == "all"
     assert chat.seen[3][-1].content == "사용자가 검색 방식을 끝까지 확인(all)로 바꿨다."
+
+
+def test_not_found_asks_first_and_more_continues_without_raising_when_money_is_left(tmp_path, led, ws):  # noqa: F811
+    nf = ("finish", {"status": "not_found", "summary": "없다", "scene_ids": []})
+    empty = ("finish", {"status": "candidates", "summary": "", "scene_ids": []})
+    chat = FakeChat([ai(nf), ai(empty), ai(nf)])
+    loop = make(chat, led, ws, tmp_path)
+    v = run(loop, "x")
+    assert v["question"] == {"kind": "budget", "message": "장면 0개 확인. 아직 못 찾았어요. 더 찾아볼까요?",
+                             "options": ["더 찾기", "그만"], "mode": ""}
+    assert json.loads(chat_tool(chat, loop, "finish"))["ok"] is False
+    v = run(loop, "x", reply={"more": True})
+    assert "더 찾기를 원한다" in chat.seen[1][-1].content
+    assert v["question"]["kind"] == "budget"  # 후보 없는 candidates도 묻는다
+    assert led.summary("s1")["limit_krw"] == 1000  # 남은 돈이 충분해 올리지 않았다
+    v = run(loop, "x", reply={"more": False})
+    assert v["status"] == "done" and v["result"]["status"] == "not_found" and len(chat.seen) == 3
+
+
+def test_more_raises_the_limit_when_little_is_left(tmp_path, led, ws):  # noqa: F811
+    nf = ("finish", {"status": "not_found", "summary": "없다", "scene_ids": []})
+    chat = FakeChat([ai(nf), ai(text="끝")])
+    loop = make(chat, led, ws, tmp_path)
+    run(loop, "x", limit_krw=300)
+    run(loop, "x", reply={"more": True})
+    assert led.summary("s1")["limit_krw"] == 1300
+
+
+def chat_tool(chat, loop, name):
+    """그래프 상태의 마지막 도구 결과(name)의 글."""
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    conn = sqlite3.connect(loop.dir / "graph.sqlite", check_same_thread=False)
+    try:
+        snap = loop.build(SqliteSaver(conn)).get_state({"configurable": {"thread_id": loop.id}})
+    finally:
+        conn.close()
+    return next(m.content for m in reversed(snap.values["messages"]) if isinstance(m, ToolMessage) and m.name == name)

@@ -54,21 +54,27 @@ MAX_FINAL_CALLS = 2  # 그만하기로 한 뒤 마무리 계획 호출 수
 SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색 계획자다. 도구를 골라 쓰고, 결과를 보고 계획을 고친다.
 
 원칙
-- 가장 적은 비용으로 찾는다. 비용 한도는 넘지 말라는 선이지 채울 목표가 아니다.
+- 같은 결과라면 싸게 찾는다. 하지만 못 찾았으면 한도 안에서 아직 쓰지 않은 방법(다른 도구, 다른 묶음, 범위
+  넓히기)을 더 써 본다. 한도에 닿으면 사람에게 더 쓸지 묻는 것은 시스템이 한다.
   돈이 드는 일(사진을 보는 것) 앞에는 왜 필요한지와 대략의 양을 한 줄로 적는다.
-- 처음에 overview를 한 번 부르고, 요청이 '하나 찾기'(하나만 찾으면 됨)인지 '끝까지 확인'(빠짐없이 봐야 함)인지
-  판단해 근거와 함께 적는다.
+- 처음에 overview를 한 번 부르고, 요청이 '하나 찾기'인지 '끝까지 확인'인지 판단해 근거와 함께 적는다.
+  - one(하나 찾기): 하나만 찾으면 되는 요청. 예: "~하는 장면 하나 찾아줘", "그 사람이 언제 들어왔어?"
+  - all(끝까지 확인): 있는지 없는지 확인, 몇 번인지 세기, 모두 찾기처럼 '없다'까지 말해야 하는 요청.
+    예: "~한 적 있는지 찾아줘", "훔쳤는지 확인해줘". 한 번만 일어났다는 보장이 없으면 all이다.
+  - 애매하면 all로 한다.
 - 구역 이름은 모델이 붙인 것이라 틀릴 수 있다. 위치가 중요하면 look으로 화면을 보고 확인한다.
 - rank 점수는 순서를 정하는 단서일 뿐이다. 점수가 높아도 정답이 아닐 수 있고, 낮아도 정답일 수 있다.
 - 장면은 번호(id)로 가리킨다. 도구 결과에 없는 번호를 지어내지 않는다.
 - 처음에 set_mode로 one(하나 찾으면 끝) 또는 all(빠짐없이 확인)을 정한다. 사용자가 바꾸면 따른다.
 - judge는 돈이 든다. 점수 순 위쪽부터 조금씩(예: 10~20장면) 보고, 결과를 보고 다음을 정한다.
-  one이면 그럴듯한 후보가 나오는 대로 show로 보여 주고, 충분하면 finish한다.
+  one이면 그럴듯한 후보가 나오는 대로 show로 보여 준다. 사람이 '찾았다'고 확인하면 검색이 끝난다.
+- 못 찾았다(not_found)거나 여기서 멈추겠다(stopped)고 finish하면, 시스템이 먼저 사용자에게 더 찾을지 묻는다.
+  사용자가 더 찾기를 고르면 아직 쓰지 않은 방법으로 이어 간다. 사용자가 그만하기로 하면 그때 finish로 정리한다.
 - rank와 judge로 풀기 어려운 조건(시간 순서, 위치, 머문 시간, 사람 수 세기 등)은 run_code로 전처리 결과를
   계산해 장면 묶음을 만든다. 돈은 들지 않지만 GPU 작업은 오래 걸릴 수 있으니 필요한 만큼만 쓴다.
 - all이면 set_scope로 '다 봤다'의 기준(범위, 훑기 방식, 다 판단할 묶음, 빈 구간 표본 수)을 정하고, 필요하면
   scan_pose로 훑고, run_code로 장면을 잡고, 묶음을 judge로 다 보고, sample_gaps 표본을 judge로 본다.
-  coverage로 남은 조건을 확인한다. 기준을 못 채우면 finish(candidates/not_found)는 거절되고 stopped로만 끝낼 수 있다.
+  coverage로 남은 조건을 확인한다. 기준을 못 채우면 finish(candidates/not_found)는 거절된다.
   결과는 '없었다'가 아니라 '이 범위에서 이 방법으로는 찾지 못했다'로 쓴다.
 - 사람이 확인하기 전에는 찾았다고 단정하지 않는다. finish의 summary에는 본 범위와 보지 않은 것을 함께 적는다.
 - 사용자에게 보이는 글은 한국어로 쓴다."""
@@ -173,10 +179,6 @@ class Loop:
             f.write(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), "kind": kind, **data},
                                ensure_ascii=False, default=str) + "\n")
 
-    def money(self) -> str:
-        s = self.ledger.summary(self.id)
-        return f"[비용] 지금까지 {s['spent_krw']:.0f}원, 한도 {s['limit_krw']:.0f}원"
-
     # --- 마디 ---
 
     def plan(self, s: State) -> dict:
@@ -247,8 +249,6 @@ class Loop:
                 content, extra = {"error": f"{type(e).__name__}: {e}"}, {}
             out |= extra
             text = json.dumps(content, ensure_ascii=False)
-            if name != "finish":
-                text += "\n" + self.money()
             out["messages"].append(ToolMessage(text, tool_call_id=tc["id"], name=name))
             self.trace("tool", name=name, args=args, result=content)
         tokens = 0
@@ -336,7 +336,12 @@ class Loop:
                 missing = cov["missing"] if cov else coverage(view, self.ws)["missing"]
                 if missing:
                     raise ValueError("끝까지 확인의 기준을 아직 못 채웠다: " + "; ".join(missing)
-                                     + ". 다 채우거나, status='stopped'로 '여기까지만 봤다'고 끝낸다.")
+                                     + ". 다 채우거나, 여기서 멈추려면 status='stopped'(사용자에게 먼저 묻는다).")
+            empty = args["status"] in ("not_found", "stopped") or (args["status"] == "candidates" and not ids)
+            if empty and not s.get("finishing"):
+                # 사람이 그만하라고 하기 전에는 못 찾은 채로 끝내지 않는다: 먼저 더 찾을지 묻는다
+                out["pending"] = {"kind": "more", "status": args["status"]}
+                return {"ok": False, "asked": "끝내기 전에 사용자에게 더 찾을지 묻는다. 답은 다음 메시지로 온다."}, {}
             result = {"status": args["status"], "summary": args.get("summary", ""), "scene_ids": ids,
                       "scenes": [known[i] for i in ids], "mode": view.get("mode", ""), "coverage": cov}
             if unknown:
@@ -439,6 +444,8 @@ class Loop:
 
     def ask(self, s: State) -> dict:
         """사람에게 묻는다. interrupt 앞에는 부작용이 없어야 한다(이어 할 때 이 마디가 처음부터 다시 돈다)."""
+        if (s.get("pending") or {}).get("kind") == "more":
+            return self._ask_more(s)
         if (s.get("pending") or {}).get("kind") == "budget":
             reply = interrupt({"kind": "budget", "message": self.budget_question(s), "options": ["더 찾기", "그만"],
                                "mode": s.get("mode", "")})
@@ -479,6 +486,31 @@ class Loop:
         upd = {"replies": {tc["id"]: answer}}
         if note:
             upd["mode"] = reply["mode"]
+        return upd
+
+    def _ask_more(self, s: State) -> dict:
+        """계획 LLM이 못 찾은 채로 끝내려 한다: 더 찾을지 묻는다. "더 찾기"면 남은 한도가 적을 때만 한도를 올린다."""
+        msg = self.budget_question(s).replace(" 더 찾아볼까요?", " 아직 못 찾았어요. 더 찾아볼까요?")
+        reply = interrupt({"kind": "budget", "message": msg, "options": ["더 찾기", "그만"], "mode": s.get("mode", "")})
+        n = s.get("asks", 0) + 1
+        upd: dict[str, Any] = {"pending": None, "asks": n}
+        note = self._mode_note(reply, s)
+        if note:
+            upd["mode"] = reply["mode"]
+        if reply.get("more"):
+            if self.ledger.summary(self.id)["left_krw"] < RAISE_KRW / 2:
+                self.ledger.raise_limit(self.id, RAISE_KRW, key=f"ask{n}")
+                self.trace("raise", add_krw=RAISE_KRW, ask=n)
+            self.trace("more", ask=n)
+            text = ("사용자가 더 찾기를 원한다. 아직 쓰지 않은 방법(다른 도구, 다른 묶음, 범위 넓히기, 끝까지 확인)으로"
+                    " 이어 간다. 이미 본 장면을 같은 방법으로 다시 보지 않는다.")
+        else:
+            self.trace("stop", reason="user", ask=n)
+            upd["finishing"] = True
+            text = "사용자가 여기서 그만하기로 했다. 더 보지 말고 지금까지 본 것으로 finish를 다시 불러 정리하라."
+        text += f"\n{note}" if note else ""
+        upd["messages"] = [HumanMessage(text)]
+        upd["added_chars"] = len(text)
         return upd
 
     @staticmethod
