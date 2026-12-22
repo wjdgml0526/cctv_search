@@ -1,0 +1,25 @@
+{# 새 검색이 본 범위. cov는 cctv/finder/coverage.py의 coverage() 결과 #}
+<section class="coverage">
+  <h3>본 범위</h3>
+  {% if not cov.scope %}
+  <p class="hint">아직 범위와 "다 봤다"의 기준을 정하지 않았습니다.</p>
+  {% else %}
+  <ul>
+    {% for v, c in (cov.videos or {}).items() %}
+    <li><b>{{ v }}</b>:
+      {% if c.error %}{{ c.error }}
+      {% else %}훑은 시간 {{ c.scanned_s | round | int }} / {{ c.range_s | round | int }}초 · 잡힌 장면 {{ c.caught }}개 · 판단 {{ c.judged }}개 · 보여 준 후보 {{ c.shown }}개{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% if cov.gaps %}
+  <p>빈 구간 표본 {{ cov.gaps.samples }} / {{ cov.gaps.need }}개 판단 · 찾는 장면 {{ cov.gaps.hits }}개
+    {% if cov.gaps.upper_95 is defined %}<span class="hint">(표본에서 하나도 안 나왔으니, 잡히지 않은 시간 중 찾는 장면이 있는 비율은 95% 확률로 {{ "%.1f" | format(cov.gaps.upper_95 * 100) }}% 이하)</span>{% endif %}</p>
+  {% endif %}
+  {% endif %}
+  {% if cov.missing %}
+  <details><summary>아직 못 본 것 {{ cov.missing | length }}가지</summary>
+    <ul>{% for m in cov.missing %}<li>{{ m }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+</section>

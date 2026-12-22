@@ -38,7 +38,8 @@ def group_videos(videos: list[dict]) -> list[dict]:
     ]
 
 
-RESULTS = {"found": "찾음", "not_found": "못 찾음", "limit": "최대 장수까지 봄"}
+RESULTS = {"found": "찾음", "not_found": "못 찾음", "limit": "최대 장수까지 봄", "answered": "답함"}
+MODES = {"one": "하나 찾기", "all": "끝까지 확인"}
 
 
 def search_state(s: dict) -> tuple[str, str]:
@@ -120,7 +121,8 @@ def list_table(request: Request):
 
 
 def _form(request: Request, con, status: int = 200, error: str | None = None, **values) -> HTMLResponse:
-    form = {"prompt": "", "videos": [], "max_photos": 0, "threshold": DEFAULT_THRESHOLD} | values
+    form = {"prompt": "", "videos": [], "max_photos": 0, "threshold": DEFAULT_THRESHOLD, "engine": "rank",
+            "mode": ""} | values
     return templates.TemplateResponse(
         request, "search_new.html",
         {"cameras": group_videos(db.list_videos(con, ready_only=True)), "form": form, "error": error},
@@ -141,9 +143,12 @@ def create_search(
     videos: Annotated[list[str], Form()] = [],  # noqa: B006 - FastAPI가 요청마다 새로 만든다
     max_photos: Annotated[str, Form()] = "0",
     threshold: Annotated[str, Form()] = str(DEFAULT_THRESHOLD),
+    engine: Annotated[str, Form()] = "rank",
+    mode: Annotated[str, Form()] = "",
 ):
     prompt = prompt.strip()
-    values = {"prompt": prompt, "videos": videos, "max_photos": max_photos, "threshold": threshold}
+    values = {"prompt": prompt, "videos": videos, "max_photos": max_photos, "threshold": threshold, "engine": engine,
+              "mode": mode}
     with db.opened() as con:
         try:
             limit, th = int(max_photos or 0), float(threshold)
@@ -155,8 +160,12 @@ def create_search(
             return _form(request, con, 400, "영상을 하나 이상 골라 주세요.", **values)
         if limit < 0 or not 0 <= th <= 1:
             return _form(request, con, 400, "최대 장수는 0 이상, 점수 기준은 0~1로 넣어 주세요.", **values)
+        if engine not in ("rank", "finder") or mode not in ("", *MODES):
+            return _form(request, con, 400, "검색 방식을 다시 골라 주세요.", **values)
+        if engine == "finder":
+            limit, th = 0, 0.75  # 새 검색: 판단 예(1)만 강조한다
         try:
-            sid = db.add_search(con, prompt, videos, limit, th)
+            sid = db.add_search(con, prompt, videos, limit, th, engine=engine, mode=mode or None)
         except ValueError as e:
             return _form(request, con, 400, str(e), **values)
     return RedirectResponse(f"/searches/{sid}", status_code=303)
@@ -176,7 +185,8 @@ def question_card(con, s: dict) -> dict | None:
         return None
     data, kind = q["data"] or {}, q["kind"]
     lines = [x for x in q["text"].splitlines() if not x.startswith("확인 이미지:")]
-    card = q | {"lines": lines, "photos": [], "scenes": [], "camera": data.get("camera")}
+    card = q | {"lines": lines, "photos": [], "scenes": [], "camera": data.get("camera"),
+                "free_text": bool(data.get("free_text")), "detail": data.get("detail") or ""}
     if kind == "hits":
         got = db.photos_by_idx(con, s["id"], data.get("photos", []))
         card["photos"] = sorted(got.values(), key=lambda x: -(x["p"] or 0))
@@ -196,7 +206,7 @@ def _live_context(con, s: dict, order: str) -> dict:
     if card:
         state, kind = "답 필요", "ask"
     return {
-        "s": s, "state": state, "kind": kind, "card": card, "order": order,
+        "s": s, "state": state, "kind": kind, "card": card, "order": order, "modes": MODES,
         "photos": db.list_photos(con, s["id"], order), "why": error_line(s["error"]) if kind == "error" else "",
         "video_label": videos_label(s["videos"], {v["key"]: v for v in db.list_videos(con)}),
         "pct": min(100, round(s["judged"] * 100 / s["max_photos"])) if s["max_photos"] else None,
@@ -225,14 +235,38 @@ def answer(
     request: Request, search_id: int, question_id: int,
     choice: Annotated[int | None, Form()] = None,
     choices: Annotated[list[int], Form()] = [],  # noqa: B006 - FastAPI가 요청마다 새로 만든다
+    text: Annotated[str, Form()] = "",
 ):
     with db.opened() as con:
         s = _search_or_404(con, search_id)
-        why = db.answer_question(con, question_id, [choice] if choice is not None else choices)
+        why = db.answer_question(con, question_id, [choice] if choice is not None else choices, text=text)
         if why:
             ctx = _live_context(con, s, "score") | {"error": why}
             return templates.TemplateResponse(request, "search.html", ctx, status_code=400)
     return RedirectResponse(f"/searches/{search_id}", status_code=303)
+
+
+@router.post("/searches/{search_id}/mode")
+def change_mode(request: Request, search_id: int, mode: Annotated[str, Form()] = ""):
+    """새 검색의 방식 바꾸기(도는 검색이 다음 계획 때 읽는다)."""
+    with db.opened() as con:
+        s = _search_or_404(con, search_id)
+        if why := db.set_mode(con, search_id, mode):
+            ctx = _live_context(con, s, "score") | {"error": why}
+            return templates.TemplateResponse(request, "search.html", ctx, status_code=400)
+    return RedirectResponse(f"/searches/{search_id}", status_code=303)
+
+
+@router.post("/searches/{search_id}/photos/{idx}/confirm")
+def confirm(request: Request, search_id: int, idx: int, back: str = ""):
+    """새 검색: "이 장면이 맞아요". 하나 찾기면 검색이 여기서 끝난다."""
+    with db.opened() as con:
+        s = _search_or_404(con, search_id)
+        if why := db.confirm_photo(con, search_id, idx):
+            ctx = _live_context(con, s, "score") | {"error": why}
+            return templates.TemplateResponse(request, "search.html", ctx, status_code=400)
+    target = back if back.startswith(f"/searches/{search_id}") else f"/searches/{search_id}"
+    return RedirectResponse(target, status_code=303)
 
 
 @router.post("/searches/{search_id}/resume")
@@ -269,7 +303,7 @@ def _result_context(con, s: dict) -> dict:
     videos = {v["key"]: v for v in db.list_videos(con)}
     state, kind = search_state(s)
     return {
-        "s": s, "state": state, "kind": kind,
+        "s": s, "state": state, "kind": kind, "modes": MODES,
         "confirmed": _with_folder(db.confirmed_photos(con, s["id"]), videos),
         "tracks": _with_folder(db.best_per_track(con, s["id"]), videos),
         "video_label": videos_label(s["videos"], videos),

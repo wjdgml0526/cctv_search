@@ -1,4 +1,4 @@
-{% set results = {"found": "찾음", "not_found": "못 찾음", "limit": "최대 장수까지 봄"} %}
+{% set finder = s.engine == "finder" %}
 <section id="live" class="live"
   {% if poll %}hx-get="/searches/{{ s.id }}/live?order={{ order }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
   <title>{% if card %}(답 필요) {% endif %}{{ s.prompt }} · cctv_search</title>
@@ -10,10 +10,25 @@
       {% if s.tier %}<span class="hint">{{ s.tier }}번째 묶음을 보는 중</span>{% endif %}
       {% if s.status in ("done", "error") %}<a class="button result-link" href="/searches/{{ s.id }}/result">결과 보기</a>{% endif %}
     </div>
+    {% if finder %}
+    <div class="progress-line">
+      <span>판단한 장면 {{ s.judged }}개 · 예 {{ s.hits }}개</span>
+    </div>
+    <div class="mode-line">
+      <span>찾는 방식: <b>{{ modes.get(s.mode, "정하는 중") }}</b></span>
+      {% if s.status in ("queued", "running") %}
+      {% for m, name in modes.items() %}{% if m != s.mode %}
+      <form method="post" action="/searches/{{ s.id }}/mode"><input type="hidden" name="mode" value="{{ m }}"><button type="submit" class="small secondary">{{ name }}로 바꾸기</button></form>
+      {% endif %}{% endfor %}
+      {% endif %}
+    </div>
+    {% if s.summary %}<p class="summary">{{ s.summary }}</p>{% endif %}
+    {% else %}
     <div class="progress-line">
       {% if pct is not none %}<div class="bar"><div style="width: {{ pct }}%"></div></div>{% endif %}
       <span>본 사진 {{ s.judged }}{% if s.max_photos %} / {{ s.max_photos }}{% endif %}장 · 기준 이상 {{ s.hits }}장</span>
     </div>
+    {% endif %}
     {% if s.status == "queued" %}<p class="hint">작업자가 가져가기를 기다리고 있습니다.</p>{% endif %}
     {% if kind == "error" %}
     <div class="srow-why">
@@ -25,11 +40,12 @@
   </div>
 
   {% if card %}{% include "_question.html" %}{% endif %}
+  {% if finder and s.coverage %}{% set cov = s.coverage %}{% include "_coverage.html" %}{% endif %}
 
   <div class="results-head">
-    <h2>판단한 사진 {{ photos | length }}장</h2>
+    <h2>{% if finder %}판단한 장면 {{ photos | length }}개{% else %}판단한 사진 {{ photos | length }}장{% endif %}</h2>
     <span class="order">
-      <a href="/searches/{{ s.id }}?order=score" {% if order == "score" %}class="on"{% endif %}>점수순</a>
+      <a href="/searches/{{ s.id }}?order=score" {% if order == "score" %}class="on"{% endif %}>{% if finder %}판단순{% else %}점수순{% endif %}</a>
       <a href="/searches/{{ s.id }}?order=recent" {% if order == "recent" %}class="on"{% endif %}>들어온 순</a>
     </span>
   </div>
@@ -38,6 +54,6 @@
     {% for ph in photos %}{% include "_photo.html" %}{% endfor %}
   </div>
   {% else %}
-  <p class="empty">아직 판단한 사진이 없습니다.</p>
+  <p class="empty">아직 판단한 {% if finder %}장면이{% else %}사진이{% endif %} 없습니다.</p>
   {% endif %}
 </section>

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}비용 · 관리 · cctv_search{% endblock %}
+{% block content %}
+<h1>새 검색 비용 <span class="hint">관리 화면</span></h1>
+<p class="hint">장부: {{ path }} · 금액은 원(실패한 호출도 청구된 만큼 포함)</p>
+{% macro krw(m) %}{{ "{:,.1f}".format(m / 1000) }}{% endmacro %}
+{% if rows or prep %}
+<table class="costs">
+  <tr><th>검색</th><th>한도</th><th>쓴 돈</th><th>호출</th><th>실패</th><th>보낸 사진</th><th>GPU 초</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td>{% if r.search_id.startswith("web-") %}<a href="/searches/{{ r.search_id[4:] }}">{{ r.search_id }}</a>{% else %}{{ r.search_id }}{% endif %}
+      {% if r.prompt %}<span class="hint">{{ r.prompt }}</span>{% endif %}</td>
+    <td>{{ krw(r.limit) if r.limit is not none else "—" }}</td>
+    <td>{{ krw(r.spent) }}</td>
+    <td>{{ r.calls }}</td>
+    <td>{{ r.failed }}</td>
+    <td>{{ r.photos }}</td>
+    <td>{{ "%.0f" | format(r.gpu_s) }}</td>
+  </tr>
+  {% endfor %}
+  {% if prep %}
+  <tr>
+    <td>준비 비용 <span class="hint">검색 밖(한도 없음)</span></td>
+    <td>—</td><td>{{ krw(prep.spent) }}</td><td>{{ prep.calls }}</td><td>{{ prep.failed }}</td><td>{{ prep.photos }}</td>
+    <td>{{ "%.0f" | format(prep.gpu_s) }}</td>
+  </tr>
+  {% endif %}
+</table>
+{% else %}
+<p class="empty">아직 적힌 비용이 없습니다.</p>
+{% endif %}
+{% endblock %}

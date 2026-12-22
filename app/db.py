@@ -20,6 +20,11 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
   작업자가 답 파일을 써서 검색이 이어 간다. 명령(scripts.answer)으로 답한 것도 작업자가 옮겨 온다.
 - search_photos: 검색이 판단한 사진 하나 = 한 줄. 작업자가 상태 파일에서 옮겨 온다. 진행 화면의 결과 목록이다.
 - clips: 결과 화면에서 "영상 보기"를 누른 장면 하나 = 한 줄. 웹이 넣고 작업자가 원본에서 20초를 잘라 둔다.
+
+검색 방식(searches.engine): rank는 예전 검색(scripts.search_run --resume), finder는 새 검색(cctv.finder.run).
+새 검색은 작업자가 view.json을 읽어 같은 표(searches, questions, search_photos)에 옮긴다. search_photos의
+track_id 칸에는 장면 번호를, p에는 판단(예 1, 모름 0.5, 아니오 0)을 적는다. 비용은 이 DB에 두지 않는다
+(cctv/finder/cost.py의 data/cost.sqlite, 관리 화면에서만 본다).
 """
 
 import json
@@ -186,6 +191,14 @@ ADDED_COLUMNS = [
     ("search_photos", "video", "TEXT"),
     ("search_photos", "start_ms", "REAL"),
     ("search_photos", "end_ms", "REAL"),
+    ("searches", "engine", "TEXT NOT NULL DEFAULT 'rank'"),  # rank / finder
+    ("searches", "mode", "TEXT"),  # 새 검색 방식: one / all / NULL(계획 LLM이 정함). 사람이 바꾸면 여기에 적는다
+    ("searches", "summary", "TEXT"),  # 새 검색 결과 요약
+    ("searches", "coverage", "TEXT"),  # 새 검색 본 범위(JSON)
+    ("searches", "finder_dir", "TEXT"),  # 새 검색 폴더(outputs/finder/web-<번호>)
+    ("search_photos", "shown", "INTEGER NOT NULL DEFAULT 0"),  # 검색이 사람에게 보여 준 후보
+    ("search_photos", "confirmed", "INTEGER NOT NULL DEFAULT 0"),  # 사람이 "이 장면이 맞다"고 했다(새 검색)
+    ("questions", "answer_text", "TEXT"),  # 글로 받은 답(새 검색의 질문)
 ]
 
 
@@ -243,6 +256,7 @@ def _search(row: sqlite3.Row | None) -> dict | None:
         return None
     d = dict(row)
     d["videos"], d["tracks"] = json.loads(d["videos"]), json.loads(d["tracks"])
+    d["coverage"] = json.loads(d["coverage"]) if d.get("coverage") else None
     return d
 
 
@@ -572,7 +586,8 @@ def retry_video(con: sqlite3.Connection, key: str) -> int:
 # --- searches ---
 
 
-def add_search(con: sqlite3.Connection, prompt: str, video_keys: list[str], max_photos: int, threshold: float) -> int:
+def add_search(con: sqlite3.Connection, prompt: str, video_keys: list[str], max_photos: int, threshold: float,
+               engine: str = "rank", mode: str | None = None) -> int:
     """고른 영상의 트랙 파일을 넣을 때 정해 둔다. 없는 영상이 있으면 ValueError."""
     keys = list(dict.fromkeys(video_keys))
     rows = {
@@ -583,12 +598,24 @@ def add_search(con: sqlite3.Connection, prompt: str, video_keys: list[str], max_
     }
     if missing := [k for k in keys if k not in rows]:
         raise ValueError(f"전처리가 끝난 영상이 아니다: {', '.join(missing)}")
+    if engine not in ("rank", "finder"):
+        raise ValueError(f"없는 검색 방식: {engine}")
     cur = con.execute(
-        """INSERT INTO searches (prompt, videos, tracks, max_photos, threshold, status, created_at)
-           VALUES (?, ?, ?, ?, ?, 'queued', ?)""",
-        (prompt, json.dumps(keys, ensure_ascii=False), json.dumps([rows[k] for k in keys]), max_photos, threshold, now()),
+        """INSERT INTO searches (prompt, videos, tracks, max_photos, threshold, status, created_at, engine, mode)
+           VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
+        (prompt, json.dumps(keys, ensure_ascii=False), json.dumps([rows[k] for k in keys]), max_photos, threshold, now(),
+         engine, mode or None),
     )
     return cur.lastrowid
+
+
+def set_mode(con: sqlite3.Connection, search_id: int, mode: str) -> str | None:
+    """새 검색의 방식을 바꾼다(도는 검색이 다음 계획 때 읽는다). 못 하면 이유."""
+    if mode not in ("one", "all"):
+        return "없는 방식입니다."
+    n = con.execute("UPDATE searches SET mode = ? WHERE id = ? AND engine = 'finder' AND status IN ('queued', 'running')",
+                    (mode, search_id)).rowcount
+    return None if n else "끝났거나 새 검색이 아닙니다."
 
 
 def get_search(con: sqlite3.Connection, search_id: int) -> dict | None:
@@ -661,6 +688,19 @@ def add_question(con: sqlite3.Connection, search_id: int, path: str, q: dict) ->
     )
 
 
+def add_finder_question(con: sqlite3.Connection, search_id: int, key: str, q: dict) -> bool:
+    """새 검색의 질문(interrupt)을 옮긴다. key가 같으면 이미 옮긴 것. 새로 넣었으면 True.
+    q: {"kind": budget/gpu/question, "message", "options"(없으면 글로 답한다), "detail"}"""
+    options = list(q.get("options") or []) or ["보내기"]
+    data = {"kind": f"finder_{q.get('kind')}", "free_text": not q.get("options"), "detail": q.get("detail", "")}
+    return con.execute(
+        """INSERT OR IGNORE INTO questions (search_id, path, kind, text, options, multi, data, asked_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?)""",
+        (search_id, key, data["kind"], q.get("message", ""), json.dumps(options, ensure_ascii=False),
+         json.dumps(data, ensure_ascii=False), now()),
+    ).rowcount == 1
+
+
 def question_paths(con: sqlite3.Connection, search_id: int) -> dict[str, dict]:
     return {r["path"]: _question(r) for r in con.execute("SELECT * FROM questions WHERE search_id = ?", (search_id,))}
 
@@ -672,8 +712,9 @@ def open_question(con: sqlite3.Connection, search_id: int) -> dict | None:
     ).fetchone())
 
 
-def answer_question(con: sqlite3.Connection, question_id: int, nums: list[int], by: str = "web") -> str | None:
-    """답을 적는다. 받을 수 없는 답이면 그 이유."""
+def answer_question(con: sqlite3.Connection, question_id: int, nums: list[int], by: str = "web",
+                    text: str | None = None) -> str | None:
+    """답을 적는다. 받을 수 없는 답이면 그 이유. text: 글로 답하는 질문(새 검색)의 답."""
     q = _question(con.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone())
     if q is None:
         return "없는 질문입니다."
@@ -682,9 +723,12 @@ def answer_question(con: sqlite3.Connection, question_id: int, nums: list[int], 
     nums = list(dict.fromkeys(nums))
     if not nums or any(not 0 <= i < len(q["options"]) for i in nums) or (not q["multi"] and len(nums) > 1):
         return "하나 이상 골라 주세요." if not nums else "고를 수 없는 답입니다."
+    if (q["data"] or {}).get("free_text") and not (text or "").strip():
+        return "답을 적어 주세요."
     con.execute(
-        "UPDATE questions SET answer = ?, answered_by = ?, answered_at = ?, written = ? WHERE id = ? AND answer IS NULL",
-        (json.dumps(nums), by, now(), int(by != "web"), question_id),
+        """UPDATE questions SET answer = ?, answered_by = ?, answered_at = ?, written = ?, answer_text = ?
+           WHERE id = ? AND answer IS NULL""",
+        (json.dumps(nums), by, now(), int(by != "web"), (text or "").strip() or None, question_id),
     )
     return None
 
@@ -705,13 +749,36 @@ def mark_written(con: sqlite3.Connection, question_id: int) -> None:
 
 def upsert_photos(con: sqlite3.Connection, search_id: int, rows: list[dict]) -> None:
     con.executemany(
-        """INSERT INTO search_photos (search_id, idx, seq, track_id, photo, p, reason, answers, label, dense, video, start_ms, end_ms)
-           VALUES (:search_id, :idx, :seq, :track_id, :photo, :p, :reason, :answers, :label, :dense, :video, :start_ms, :end_ms)
+        """INSERT INTO search_photos (search_id, idx, seq, track_id, photo, p, reason, answers, label, dense, video, start_ms,
+               end_ms, shown)
+           VALUES (:search_id, :idx, :seq, :track_id, :photo, :p, :reason, :answers, :label, :dense, :video, :start_ms,
+               :end_ms, :shown)
            ON CONFLICT (search_id, idx) DO UPDATE SET p = excluded.p, reason = excluded.reason,
-               answers = excluded.answers""",
-        [{"video": None, "start_ms": None, "end_ms": None} | r
+               answers = excluded.answers, photo = excluded.photo, shown = MAX(shown, excluded.shown)""",
+        [{"video": None, "start_ms": None, "end_ms": None, "shown": 0} | r
          | {"search_id": search_id, "answers": json.dumps(r.get("answers") or [], ensure_ascii=False)} for r in rows],
     )
+
+
+def scene_index(con: sqlite3.Connection, search_id: int) -> dict[str, int]:
+    """새 검색: 장면 번호(track_id 칸) → 사진 번호."""
+    return {r["track_id"]: r["idx"] for r in con.execute(
+        "SELECT track_id, idx FROM search_photos WHERE search_id = ?", (search_id,))}
+
+
+def confirm_photo(con: sqlite3.Connection, search_id: int, idx: int) -> str | None:
+    """사람이 "이 장면이 맞다"고 했다(새 검색). 못 하면 이유."""
+    n = con.execute(
+        """UPDATE search_photos SET confirmed = 1 WHERE search_id = ? AND idx = ?
+           AND EXISTS (SELECT 1 FROM searches WHERE id = ? AND engine = 'finder')""",
+        (search_id, idx, search_id),
+    ).rowcount
+    return None if n else "없는 사진입니다."
+
+
+def confirmed_scenes(con: sqlite3.Connection, search_id: int) -> list[str]:
+    return [r["track_id"] for r in con.execute(
+        "SELECT track_id FROM search_photos WHERE search_id = ? AND confirmed = 1 ORDER BY idx", (search_id,))]
 
 
 def photo_scores(con: sqlite3.Connection, search_id: int) -> dict[int, float | None]:
@@ -745,6 +812,8 @@ def confirmed_photos(con: sqlite3.Connection, search_id: int) -> list[dict]:
     ):
         data = json.loads(r["data"] or "{}")
         idx += data.get("photos", []) + [i for g in data.get("scenes", []) for i in g]
+    idx += [r["idx"] for r in con.execute(
+        "SELECT idx FROM search_photos WHERE search_id = ? AND confirmed = 1", (search_id,))]  # 새 검색
     got = photos_by_idx(con, search_id, list(dict.fromkeys(idx)))
     return sorted(got.values(), key=lambda x: (x["p"] is None, -(x["p"] or 0), x["seq"]))
 

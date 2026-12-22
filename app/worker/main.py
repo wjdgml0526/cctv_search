@@ -11,6 +11,8 @@
 - 구역 줄: 영상 관리에서 누른 구역 다시 만들기를 한 번에 하나씩 돌린다(terra 호출, GPU 안 씀).
 - 지우기: 영상 관리에서 지우기를 누른 영상의 파일을 지우고 표에서 뺀다.
 - 영상 자르기: 결과 화면에서 "영상 보기"를 누른 장면을 한 번에 하나씩 자른다(ffmpeg, 몇 초).
+- 새 검색(engine=finder)은 finder_job.py가 맡는다. 사람에게 물을 때는 프로세스가 끝나 있고(procs에 None),
+  답이 오면 그 답으로 다시 띄운다. 기다리는 검색은 MAX_SEARCHES에 세지 않는다.
 - 검색·전처리·구역 작업이 남아 있는 동안은 서버 재부팅을 막는다(shutdown_lock.py).
 """
 
@@ -19,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app import db
-from app.worker import clips, prep_job, search_job, zones
+from app.worker import clips, finder_job, prep_job, search_job, zones
 from app.worker.shutdown_lock import ShutdownLock
 from app.worker.videos import is_ready, remove_files, scan, scan_sources, source_info
 
@@ -68,12 +70,62 @@ def delete_videos(con) -> None:
 
 
 def launch(con, search: dict):
+    if search.get("engine") == "finder":
+        return launch_finder(con, search)
     if not search["state_path"]:
         fields = search_job.prepare(search)
         db.update_search(con, search["id"], **fields)
         search |= fields
     print(f"[검색 {search['id']}] 시작: {search['prompt']} → {search['log_path']}", flush=True)
     return search_job.start(search)
+
+
+def launch_finder(con, s: dict):
+    """새 검색을 띄운다. 답을 기다리는 중이면 띄우지 않고 None(답이 오면 check_finder가 띄운다)."""
+    if not s.get("finder_dir"):
+        fields = finder_job.prepare(s)
+        db.update_search(con, s["id"], **fields)
+        s |= fields
+    view = finder_job.read_view(s)
+    if view and view.get("question"):
+        if q := finder_job.answered(con, s):
+            db.mark_written(con, q["id"])
+            print(f"[검색 {s['id']}] 답을 받아 이어 감", flush=True)
+            return finder_job.start(s, finder_job.reply_of(q))
+        return None
+    print(f"[검색 {s['id']}] 새 검색 시작: {s['prompt']} → {s['log_path']}", flush=True)
+    return finder_job.start(s)
+
+
+def video_starts(con, s: dict) -> dict:
+    starts = {}
+    for key in set(s["videos"]):
+        v = db.get_video(con, key)
+        starts[key] = datetime.fromisoformat(v["start_at"]) if v and v["start_at"] else None
+    return starts
+
+
+def check_finder(con, procs: dict, sid: int) -> None:
+    s, p = procs[sid]
+    s["mode"] = (db.get_search(con, sid) or {}).get("mode")  # 사람이 바꿨을 수 있다
+    view = finder_job.sync(con, s, video_starts(con, s))
+    if p is not None:
+        rc = p.poll()
+        if rc is None:
+            return
+        if rc == 0 and view and view.get("question"):
+            procs[sid] = (s, None)  # 답을 기다린다
+            return
+        fields = finder_job.outcome(view, rc, s["log_path"]) | {"finished_at": db.now(), "asking": None}
+        db.update_search(con, sid, **fields)
+        print(f"[검색 {sid}] {fields['status']} {fields.get('result') or ''}", flush=True)
+        del procs[sid]
+        return
+    if q := finder_job.answered(con, s):
+        db.mark_written(con, q["id"])
+        db.update_search(con, sid, asking=None)
+        print(f"[검색 {sid}] 답을 받아 이어 감", flush=True)
+        procs[sid] = (s, finder_job.start(s, finder_job.reply_of(q)))
 
 
 _tracks: dict[int, dict] = {}  # 검색 번호 → {트랙 id: Track}. 사진 시각 계산용, 검색마다 한 번 읽는다
@@ -122,6 +174,13 @@ def sync_search(con, s: dict) -> None:
 
 def check_searches(con, procs: dict) -> None:
     for sid, (s, p) in list(procs.items()):
+        if s.get("engine") == "finder":
+            try:
+                check_finder(con, procs, sid)
+            except Exception as e:  # noqa: BLE001 - 이 검색만 오류로 두고 작업자는 계속 돈다
+                db.update_search(con, sid, status="error", error=f"작업자 오류: {e!r}", finished_at=db.now())
+                procs.pop(sid, None)
+            continue
         rc = p.poll()
         sync_search(con, s)
         if rc is None:
@@ -131,7 +190,7 @@ def check_searches(con, procs: dict) -> None:
         db.update_search(con, sid, **fields)
         print(f"[검색 {sid}] {fields['status']} {fields.get('result') or ''}", flush=True)
         del procs[sid]
-    while len(procs) < MAX_SEARCHES and (s := db.claim_search(con)):
+    while sum(p is not None for _, p in procs.values()) < MAX_SEARCHES and (s := db.claim_search(con)):
         try:
             procs[s["id"]] = (s, launch(con, s))
         except Exception as e:  # noqa: BLE001 - 시작하지 못한 검색만 오류로 두고 작업자는 계속 돈다

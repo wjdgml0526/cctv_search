@@ -11,7 +11,12 @@
 </div>
 <p class="live-line"><span class="sst sst-{{ kind }}">{{ state }}</span>
   <span class="hint">{% for line in video_label %}{{ line }}{% if not loop.last %} · {% endif %}{% endfor %}</span>
-  <span class="hint">본 사진 {{ s.judged }}장</span></p>
+  <span class="hint">{% if s.engine == "finder" %}판단한 장면 {{ s.judged }}개 · {{ modes.get(s.mode, "방식 미정") }}{% else %}본 사진 {{ s.judged }}장{% endif %}</span></p>
+{% if s.engine == "finder" %}
+{% if s.result == "not_found" %}<p class="summary">이 범위에서 이 방법으로는 찾지 못했습니다.</p>{% endif %}
+{% if s.summary %}<p class="summary">{{ s.summary }}</p>{% endif %}
+{% if s.coverage %}{% set cov = s.coverage %}{% include "_coverage.html" %}{% endif %}
+{% endif %}
 
 <section class="rsection">
   <h2>사람이 확인한 장면</h2>
@@ -23,7 +28,11 @@
 </section>
 
 <section class="rsection">
+  {% if s.engine == "finder" %}
+  <h2>판단한 장면 <span class="hint">{{ tracks | length }}개 · 예, 모름, 아니오 순</span></h2>
+  {% else %}
   <h2>점수순 후보 <span class="hint">{{ tracks | length }}개 · 같은 사람·물건은 점수가 가장 높은 사진 하나로 묶었습니다</span></h2>
+  {% endif %}
   {% if tracks %}
   {% for ph in tracks %}{% include "_result_item.html" %}{% endfor %}
   {% else %}

@@ -2,11 +2,16 @@
   <a href="/searches/{{ s.id }}/photos/{{ ph.idx }}" target="_blank"><img src="/searches/{{ s.id }}/photos/{{ ph.idx }}" loading="lazy" alt=""></a>
   <div class="rinfo">
     <div class="rline">
+      {% if s.engine == "finder" %}
+      <span class="score">{{ ph.answers[0].answer if ph.answers else "판단 전" }}</span>
+      {% if ph.shown %}<span class="badge">보여 준 후보</span>{% endif %}
+      {% else %}
       <span class="score">{% if ph.p is none %}판단 실패{% else %}{{ "%.2f" | format(ph.p) }}{% endif %}</span>
+      {% endif %}
       <span>{{ ph.label or "시각 모름" }}</span>
       <span class="hint">{{ ph.folder }}</span>
     </div>
-    {% if ph.answers %}
+    {% if ph.answers and s.engine != "finder" %}
     <div class="rans">{% for a in ph.answers %}<span class="ans ans-{{ a.answer }}">{{ a.name }} {{ a.answer }}</span>{% endfor %}</div>
     {% endif %}
     {% if ph.reason %}<p class="reason">{{ ph.reason }}</p>{% endif %}

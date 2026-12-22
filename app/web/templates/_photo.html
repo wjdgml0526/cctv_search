@@ -1,8 +1,18 @@
-<figure class="photo {% if ph.p is not none and ph.p >= s.threshold %}photo-hit{% endif %}">
+<figure class="photo {% if s.engine == "finder" %}{% if ph.confirmed or ph.p == 1 %}photo-hit{% endif %}{% elif ph.p is not none and ph.p >= s.threshold %}photo-hit{% endif %}">
   <a href="/searches/{{ s.id }}/photos/{{ ph.idx }}" target="_blank"><img src="/searches/{{ s.id }}/photos/{{ ph.idx }}" loading="lazy" alt=""></a>
   <figcaption>
+    {% if s.engine == "finder" %}
+    <span class="score">{{ ph.answers[0].answer if ph.answers else "판단 전" }}
+      {% if ph.confirmed %}<span class="badge badge-ok">확인함</span>{% elif ph.shown %}<span class="badge">보여 준 후보</span>{% endif %}</span>
+    <span class="hint">{{ ph.label }}</span>
+    {% if ph.reason %}<span class="reason">{{ ph.reason }}</span>{% endif %}
+    {% if not ph.confirmed %}
+    <form method="post" action="/searches/{{ s.id }}/photos/{{ ph.idx }}/confirm"><button type="submit" class="small">이 장면이 맞아요</button></form>
+    {% endif %}
+    {% else %}
     <span class="score">{% if ph.p is none %}판단 실패{% else %}{{ "%.2f" | format(ph.p) }}{% endif %}</span>
     <span class="hint">{{ ph.label }}{% if ph.dense %} · 다시 봄{% endif %}</span>
     {% if ph.reason %}<span class="reason">{{ ph.reason }}</span>{% endif %}
+    {% endif %}
   </figcaption>
 </figure>

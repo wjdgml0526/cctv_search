@@ -186,3 +186,23 @@ a.button.secondary { color: var(--fg); background: var(--card); border: 1px soli
 .reason { margin: 0; line-height: 1.4; }
 .clip video { width: 100%; max-width: 640px; border-radius: 6px; background: #000; }
 .rfoot { border-top: 1px solid var(--line); padding-top: 12px; line-height: 1.5; }
+
+/* 새 검색 */
+[hidden] { display: none !important; }
+.engine { display: flex; flex-direction: column; gap: 6px; }
+.modes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
+.mode-line { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 0.9rem; }
+.mode-line form { margin: 0; }
+.summary { margin: 0; white-space: pre-wrap; line-height: 1.45; }
+.badge { display: inline-block; font-size: 0.72rem; font-weight: normal; padding: 1px 7px; border-radius: 999px; background: #eef0f3; color: var(--muted); }
+.badge-ok { background: #e6f4ea; color: #1e6b34; }
+.photo form { margin: 4px 0 0; }
+.coverage { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; font-size: 0.9rem; }
+.coverage h3 { margin: 0 0 6px; font-size: 1rem; }
+.coverage ul { margin: 4px 0; padding-left: 20px; }
+.coverage p { margin: 6px 0 0; }
+.qcard textarea { width: 100%; font: inherit; }
+.qdetail { white-space: pre-wrap; font-size: 0.82rem; margin: 6px 0 0; }
+.costs { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.costs th, .costs td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: right; }
+.costs th:first-child, .costs td:first-child { text-align: left; }

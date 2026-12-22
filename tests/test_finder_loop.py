@@ -393,3 +393,56 @@ def test_scan_pose_saves_reuses_and_asks_when_long(tmp_path, led, ws, monkeypatc
     assert q["kind"] == "gpu" and q["message"] == "자세 훑기에 약 67분 걸릴 것 같아요. 진행할까요?"
     v = run(loop, "x", reply={"ok": False})
     assert v["status"] == "answered" and "허락하지" in tool_result(chat2, 1, "scan_pose") and len(runs) == 2
+
+
+
+def _judged_then_ask(tmp_path, led, ws, box, mode, rest=()):  # noqa: F811
+    judge, _ = judge_of(tmp_path, led)
+    chat = FakeChat([ai(RANK), ai(JUDGE(1)), ai(("ask", {"question": "더 볼까요?", "options": ["예"]})), *rest])
+    loop = make(chat, led, ws, tmp_path, judge=judge, inbox=lambda: box)
+    states: list = []
+    v = run(loop, "상자", mode=mode, on_state=states.append)
+    assert v["question"]["kind"] == "question" and len(chat.seen) == 3
+    return loop, chat, v, states
+
+
+def test_preset_mode_state_stream_and_verdict_photos(tmp_path, led, ws):  # noqa: F811
+    _, chat, v, states = _judged_then_ask(tmp_path, led, ws, {}, "all")
+    assert "끝까지 확인(all)로 정했다" in chat.seen[0][1].content and v["mode"] == "all"
+    a = next(iter(v["verdicts"]))
+    assert v["verdicts"][a]["photos"] and all(p.endswith(".jpg") for p in v["verdicts"][a]["photos"])
+    assert len(states) >= 3 and states[-1]["verdicts"] == v["verdicts"]
+
+
+def test_inbox_confirm_ends_a_find_one_search_without_the_planner(tmp_path, led, ws):  # noqa: F811
+    box: dict = {}
+    loop, chat, v, _ = _judged_then_ask(tmp_path, led, ws, box, "one")
+    a = next(iter(v["verdicts"]))
+    box.update(confirmed=[a])
+    v = run(loop, "상자", reply={"answer": "예"})
+    assert len(chat.seen) == 3  # 계획 LLM을 다시 부르지 않았다
+    assert v["status"] == "done" and v["confirmed"] == {a: True}
+    assert v["result"]["status"] == "candidates" and v["result"]["scene_ids"][0] == a
+    assert v["result"]["summary"] == "사람이 찾는 장면을 확인했다."
+
+
+def test_inbox_confirm_in_check_all_is_a_note_for_the_planner(tmp_path, led, ws):  # noqa: F811
+    box: dict = {}
+    loop, chat, v, _ = _judged_then_ask(tmp_path, led, ws, box, "all", [ai(text="끝"), ai(text="또")])
+    a = next(iter(v["verdicts"]))
+    box.update(mode="all", confirmed=[a, "없는장면"])
+    v = run(loop, "상자", reply={"answer": "예"})
+    assert v["status"] == "answered" and v["confirmed"] == {a: True} and v["mode"] == "all"
+    note = chat.seen[3][-1]  # 메모는 이번 계획 입력의 맨 끝에 붙는다
+    assert isinstance(note, HumanMessage) and f"장면 {a}이(가) 찾는 장면이 맞다" in note.content
+    assert "없는장면" not in note.content
+
+
+def test_inbox_mode_change_is_a_note_and_changes_the_mode(tmp_path, led, ws):  # noqa: F811
+    box: dict = {}
+    loop, chat, v, _ = _judged_then_ask(tmp_path, led, ws, box, "", [ai(text="끝")])
+    assert v["mode"] == ""
+    box.update(mode="all", confirmed=[])
+    v = run(loop, "상자", reply={"answer": "예"})
+    assert v["mode"] == "all"
+    assert chat.seen[3][-1].content == "사용자가 검색 방식을 끝까지 확인(all)로 바꿨다."

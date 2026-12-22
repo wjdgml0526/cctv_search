@@ -38,7 +38,19 @@
     {% endfor %}
   </fieldset>
 
-  <details class="advanced">
+  <fieldset class="engine">
+    <legend>검색 방식</legend>
+    <label class="slot"><input type="radio" name="engine" value="rank" {% if form.engine != "finder" %}checked{% endif %}> 예전 검색 <span class="hint">점수순으로 사진을 보고 기준 이상이면 묻습니다</span></label>
+    <label class="slot"><input type="radio" name="engine" value="finder" {% if form.engine == "finder" %}checked{% endif %}> 새 검색 <span class="hint">계획을 세워 장면을 좁혀 가며 찾습니다</span></label>
+    <div class="modes" data-finder-only>
+      <span class="label">찾는 방식</span>
+      <label class="slot"><input type="radio" name="mode" value="" {% if not form.mode %}checked{% endif %}> 알아서</label>
+      <label class="slot"><input type="radio" name="mode" value="one" {% if form.mode == "one" %}checked{% endif %}> 하나 찾기 <span class="hint">찾았다고 확인하면 끝</span></label>
+      <label class="slot"><input type="radio" name="mode" value="all" {% if form.mode == "all" %}checked{% endif %}> 끝까지 확인 <span class="hint">정한 범위를 다 볼 때까지</span></label>
+    </div>
+  </fieldset>
+
+  <details class="advanced" data-rank-only>
     <summary>고급 설정</summary>
     <label class="field">
       <span class="label">최대로 볼 사진 수</span>
@@ -68,5 +80,14 @@
     boxes.forEach((b) => b.addEventListener("change", sync));
     sync();
   });
+  // 검색 방식에 따라 그 방식에만 쓰는 칸을 보이고 숨긴다
+  const engines = document.querySelectorAll("input[name=engine]");
+  const showEngine = () => {
+    const finder = document.querySelector("input[name=engine]:checked").value === "finder";
+    document.querySelectorAll("[data-finder-only]").forEach((el) => (el.hidden = !finder));
+    document.querySelectorAll("[data-rank-only]").forEach((el) => (el.hidden = finder));
+  };
+  engines.forEach((e) => e.addEventListener("change", showEngine));
+  showEngine();
 </script>
 {% endblock %}

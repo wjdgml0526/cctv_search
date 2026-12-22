@@ -16,6 +16,11 @@
   </div>
   {% endfor %}
 
+  {% if card.detail %}<details><summary class="hint">자세히</summary><pre class="qdetail">{{ card.detail }}</pre></details>{% endif %}
+
+  {% if card.free_text %}
+  <textarea name="text" rows="3" required placeholder="답을 적어 주세요"></textarea>
+  {% endif %}
   {% if card.multi %}
   <div class="qchecks">
     {% for o in card.options %}

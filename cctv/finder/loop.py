@@ -96,6 +96,7 @@ class State(TypedDict, total=False):
     asks: int  # 비용을 물은 횟수(한도 올리기를 두 번 적지 않는 열쇠)
     finishing: bool  # 사람이 그만하기로 했다
     scope: dict | None  # 끝까지 확인의 범위와 기준(set_scope)
+    confirmed: Annotated[dict, _merge]  # 사람이 "이 장면이 맞다"고 한 장면 번호
     final_calls: int
 
 
@@ -133,9 +134,14 @@ def _chars(msgs: list) -> int:
     return n
 
 
-def first_messages(prompt: str, limit_krw: int) -> list:
-    return [SystemMessage(SYSTEM),
-            HumanMessage(f"요청: {prompt}\n비용 한도: {limit_krw}원(넘으면 사람에게 더 쓸지 묻는다).")]
+MODE_NAMES = {"one": "하나 찾기(one)", "all": "끝까지 확인(all)"}
+
+
+def first_messages(prompt: str, limit_krw: int, mode: str = "") -> list:
+    text = f"요청: {prompt}\n비용 한도: {limit_krw}원(넘으면 사람에게 더 쓸지 묻는다)."
+    if mode in MODE_NAMES:
+        text += f"\n사용자가 검색 방식을 {MODE_NAMES[mode]}로 정했다. set_mode로 바꾸지 않는다."
+    return [SystemMessage(SYSTEM), HumanMessage(text)]
 
 
 def _refused_before_billing(e: Exception) -> bool:
@@ -150,10 +156,11 @@ class Loop:
     def __init__(self, search_id: str, chat, ledger: Ledger, ws: Workspace, model: str = MODEL,
                  out_dir: Path = OUT_DIR, max_steps: int = MAX_STEPS, max_output: int = MAX_OUTPUT,
                  refused: Callable[[Exception], bool] = _refused_before_billing, judge: Judge | None = None,
-                 sandbox: Sandbox | None = None):
+                 sandbox: Sandbox | None = None, inbox: Callable[[], dict | None] | None = None):
         self.id, self.chat, self.ledger, self.ws, self.model = search_id, chat, ledger, ws, model
         self.judge = judge
         self.sandbox = sandbox
+        self.inbox = inbox  # 검색 중에 사람이 보낸 것: {"mode": one/all, "confirmed": [장면 번호]}
         self.dir = out_dir / search_id
         self.max_steps, self.max_output, self.refused = max_steps, max_output, refused
 
@@ -179,9 +186,16 @@ class Loop:
         final = bool(s.get("finishing"))
         if final and s.get("final_calls", 0) >= MAX_FINAL_CALLS:
             return {"status": "stopped", "result": self.fallback(s, "stopped")}
-        msgs = s["messages"]
+        notes, upd = self._read_inbox(s)
+        if upd.get("confirmed") and upd.get("mode", s.get("mode")) == "one":
+            # 하나 찾기는 사람이 "찾았다"면 끝난다(계획 LLM을 다시 부르지 않는다)
+            view = {**s, **upd, "confirmed": {**s.get("confirmed", {}), **upd["confirmed"]}}
+            r = self.fallback(view, "candidates") | {"summary": "사람이 찾는 장면을 확인했다."}
+            self.trace("stop", reason="confirmed", scenes=list(upd["confirmed"]))
+            return {**upd, "status": "done", "result": r}
+        msgs = s["messages"] + notes
         if s.get("last_input"):
-            est = s["last_input"] + s.get("added_chars", 0) + s.get("added_tokens", 0)
+            est = s["last_input"] + s.get("added_chars", 0) + s.get("added_tokens", 0) + _chars(notes)
         else:
             est = _chars(msgs) + len(json.dumps(TOOLS, ensure_ascii=False)) + s.get("added_tokens", 0)
         try:
@@ -190,7 +204,7 @@ class Loop:
             self.trace("stop", reason="budget", need_krw=e.need_krw, left_krw=e.left_krw, final=final)
             if final:  # 마무리 몫도 모자라다: 계획 LLM 없이 지금까지로 끝낸다
                 return {"status": "stopped", "result": self.fallback(s, "stopped")}
-            return {"pending": {"kind": "budget"}}
+            return {"pending": {"kind": "budget"}}  # 받은 메모는 이어 할 때 다시 읽는다(같은 내용이면 같은 결과)
         try:
             ai = self.chat.invoke(msgs)
         except Exception as e:
@@ -202,9 +216,24 @@ class Loop:
         self.trace("plan", step=s.get("steps", 0) + 1, text=ai.text, tool_calls=ai.tool_calls,
                    input_tokens=u["input_tokens"], cached=u["input_tokens_details"]["cached_tokens"],
                    output_tokens=u["output_tokens"], krw=krw, final=final)
-        return {"messages": [ai], "steps": s.get("steps", 0) + 1, "last_input": u["input_tokens"],
+        return {**upd, "messages": [*notes, ai], "steps": s.get("steps", 0) + 1, "last_input": u["input_tokens"],
                 "added_tokens": -s.get("added_tokens", 0), "added_chars": -s.get("added_chars", 0),
                 "final_calls": s.get("final_calls", 0) + final}
+
+    def _read_inbox(self, s: State) -> tuple[list, dict]:
+        """사람이 검색 중에 보낸 방식 바꾸기와 "이 장면이 맞다". 이미 반영한 것은 다시 넣지 않는다."""
+        box = (self.inbox() if self.inbox else None) or {}
+        notes, upd = [], {}
+        m = box.get("mode")
+        if m in MODE_NAMES and m != s.get("mode"):
+            notes.append(HumanMessage(f"사용자가 검색 방식을 {MODE_NAMES[m]}로 바꿨다."))
+            upd["mode"] = m
+        known = s.get("scenes", {})
+        new = [i for i in box.get("confirmed", []) if i in known and i not in s.get("confirmed", {})]
+        if new:
+            upd["confirmed"] = dict.fromkeys(new, True)
+            notes.append(HumanMessage(f"사용자가 장면 {', '.join(new)}이(가) 찾는 장면이 맞다고 확인했다."))
+        return notes, upd
 
     def tools(self, s: State) -> dict:
         ai: AIMessage = s["messages"][-1]
@@ -345,12 +374,14 @@ class Loop:
         items = [(sc, self.ws.scene_photos(sc, args.get("mode", "crop"), float(args.get("step_ms") or 500)))
                  for sc in (Scene.from_dict(known[i]) for i in pick)]
         jr = self.judge.run(items, q)
+        paths = {sc.id: [p.path for p in ps] for sc, ps in items}
         rows, no, errors = [], [], []
         for v in jr.verdicts:
             if v.answer == "error":
                 errors.append({"id": v.scene_id, "error": v.reason})
                 continue
-            out["verdicts"][v.scene_id] = {"question": q, "answer": v.answer, "reason": v.reason, "at_ms": v.at_ms}
+            out["verdicts"][v.scene_id] = {"question": q, "answer": v.answer, "reason": v.reason, "at_ms": v.at_ms,
+                                           "photos": paths.get(v.scene_id, [])}
             if v.answer == "no":
                 no.append(v.scene_id)
             else:
@@ -478,7 +509,8 @@ class Loop:
     def fallback(self, s: State, status: str) -> dict:
         """계획 LLM이 finish를 못 부르고 끝날 때의 결과: 보여 준 장면과 yes 판단 장면."""
         known = s.get("scenes", {})
-        ids = list(s.get("shown", {}))
+        ids = list(s.get("confirmed", {}))
+        ids += [i for i in s.get("shown", {}) if i not in ids]
         ids += [i for i, v in s.get("verdicts", {}).items() if v.get("answer") == "yes" and i not in ids]
         ids = [i for i in ids if i in known]
         return {"status": status, "summary": "", "scene_ids": ids, "scenes": [known[i] for i in ids],
@@ -532,11 +564,14 @@ def tc_of(name: str, args: dict) -> dict:
     return {"name": name, "args": args}
 
 
-def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, reply: dict | None = None) -> dict:
+def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, reply: dict | None = None,
+        mode: str = "", on_state: Callable[[dict], None] | None = None) -> dict:
     """처음이면 시작하고, 이미 있으면 멈춘 곳에서 이어 간다. 사람에게 물을 것이 생기면 멈추고
     상태 값에 "question"(interrupt 내용)을 담아 돌려준다. 그 답은 reply로 주고 다시 부른다.
     reply: 비용 질문이면 {"more": bool}, ask 도구면 {"answer": str}, 긴 GPU 작업이면 {"ok": bool}.
-    비용 질문과 ask에는 "mode"(one/all)를 더할 수 있다."""
+    비용 질문과 ask에는 "mode"(one/all)를 더할 수 있다.
+    mode: 처음 시작할 때 사람이 정한 방식(없으면 계획 LLM이 정한다).
+    on_state: 마디가 끝날 때마다 전체 상태 값으로 부른다(웹 진행 화면용)."""
     from langsmith import tracing_context
 
     loop.ledger.open_search(loop.id, limit_krw)
@@ -549,17 +584,23 @@ def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, 
     try:
         app = loop.build(SqliteSaver(conn))
         snap = app.get_state(config)
+
+        def go(inp) -> None:
+            for values in app.stream(inp, config, stream_mode="values", durability="sync"):
+                if on_state:
+                    on_state(values)
+
         with tracing_context(enabled=False):
             if not snap.values:
-                app.invoke({"messages": first_messages(prompt, limit_krw), "steps": 0, "status": "", "mode": ""},
-                           config, durability="sync")
+                go({"messages": first_messages(prompt, limit_krw, mode), "steps": 0, "status": "",
+                    "mode": mode if mode in MODE_NAMES else ""})
             elif snap.interrupts:
                 if reply is None:
                     raise ValueError("사람의 답을 기다리는 검색이다(reply 필요)")
                 loop.trace("reply", reply=reply)
-                app.invoke(Command(resume=reply), config, durability="sync")
+                go(Command(resume=reply))
             elif snap.next:
-                app.invoke(None, config, durability="sync")
+                go(None)
         snap = app.get_state(config)
         values = dict(snap.values)
         if snap.interrupts:
