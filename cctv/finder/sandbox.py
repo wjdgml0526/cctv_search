@@ -126,7 +126,15 @@ class Sandbox:
 
     @staticmethod
     def key(code: str, data: dict[str, Path], gpu: bool) -> str:
-        return hashlib.sha1(json.dumps([code, sorted((k, str(v)) for k, v in data.items()), gpu]).encode()).hexdigest()
+        """코드·GPU·데이터(경로, 크기, 고친 시각)가 같으면 같은 열쇠. 자세 파일처럼 자라는 데이터도 알아챈다."""
+        def stamp(p: Path) -> list:
+            try:
+                st = p.stat()
+                return [str(p), st.st_size, st.st_mtime_ns]
+            except OSError:
+                return [str(p)]
+        files = sorted((k, stamp(v)) for k, v in data.items())
+        return hashlib.sha1(json.dumps([code, files, gpu]).encode()).hexdigest()
 
     def run(self, code: str, data: dict[str, Path], timeout_s: int = 300, gpu: bool = False) -> CodeRun:
         if why := available():

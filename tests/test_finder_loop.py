@@ -124,14 +124,14 @@ def test_api_error_is_recorded_and_raised(tmp_path, led, ws):  # noqa: F811
 
 
 def _over_budget_first(chat_rest):
-    # 한도 80원(남김 50원 → 쓸 수 있는 30원). 첫 호출 예약 약 24원, 실제 16원 → 두 번째 예약이 넘친다
-    return FakeChat([ai(("overview", {}), inp=1000, out=3000), *chat_rest])
+    # 한도 90원(남김 50원 → 쓸 수 있는 40원). 첫 호출 예약 약 31원, 실제 26원 → 두 번째 예약(약 22원)이 넘친다
+    return FakeChat([ai(("overview", {}), inp=1000, out=5000), *chat_rest])
 
 
 def test_budget_asks_without_money_and_raises_once(tmp_path, led, ws):  # noqa: F811
     chat = _over_budget_first([ai(("finish", {"status": "not_found", "summary": "없다", "scene_ids": []}))])
     loop = make(chat, led, ws, tmp_path)
-    v = run(loop, "x", limit_krw=80)
+    v = run(loop, "x", limit_krw=90)
     q = v["question"]
     assert q["kind"] == "budget" and q["message"] == "장면 0개 확인. 더 찾아볼까요?" and "원" not in q["message"]
     assert len(chat.seen) == 1 and not v.get("status")
@@ -140,25 +140,25 @@ def test_budget_asks_without_money_and_raises_once(tmp_path, led, ws):  # noqa: 
     v = run(loop, "x", reply={"more": True})
     assert v["status"] == "done" and len(chat.seen) == 2
     assert "한도가 1000원 늘었다" in chat.seen[1][-1].content
-    assert led.summary("s1")["limit_krw"] == 1080
+    assert led.summary("s1")["limit_krw"] == 1090
     assert led.con.execute("SELECT COUNT(*) FROM budget_raises").fetchone()[0] == 1
 
 
 def test_budget_stop_lets_the_planner_finish_from_the_reserve(tmp_path, led, ws):  # noqa: F811
     chat = _over_budget_first([ai(("finish", {"status": "stopped", "summary": "그만", "scene_ids": []}))])
     loop = make(chat, led, ws, tmp_path)
-    run(loop, "x", limit_krw=80)
+    run(loop, "x", limit_krw=90)
     v = run(loop, "x", reply={"more": False, "mode": "all"})
     assert v["status"] == "done" and v["result"]["status"] == "stopped" and v["mode"] == "all"
     last = chat.seen[1][-1].content
     assert "그만하기로" in last and "끝까지 확인" in last
-    assert led.summary("s1")["limit_krw"] == 80  # 올리지 않았다
+    assert led.summary("s1")["limit_krw"] == 90  # 올리지 않았다
 
 
 def test_stop_without_reserve_left_ends_with_what_was_found(tmp_path, led, ws):  # noqa: F811
-    chat = FakeChat([ai(("overview", {}), inp=1000, out=12000)])  # 실제 61원: 마무리 몫까지 거의 썼다
+    chat = FakeChat([ai(("overview", {}), inp=1000, out=14000)])  # 실제 71원: 마무리 몫까지 거의 썼다
     loop = make(chat, led, ws, tmp_path)
-    v = run(loop, "x", limit_krw=80)
+    v = run(loop, "x", limit_krw=90)
     assert v["question"]["kind"] == "budget"
     v = run(loop, "x", reply={"more": False})
     assert v["status"] == "stopped" and v["result"]["scene_ids"] == [] and len(chat.seen) == 1
@@ -317,3 +317,79 @@ open('/work/result.json', 'w').write(json.dumps({'scenes': scenes, 'n': len(trac
     assert res["exit"] == 0, res
     (sid,) = v["sets"]["code1"]
     assert v["scenes"][sid]["track"] == "t1" and v["scenes"][sid]["end_ms"] == 4000
+
+
+def SCOPE(**kw):
+    return ("set_scope", {"videos": [VIDEO], "start_ms": None, "end_ms": None, "scan": "tracks", "step_ms": 500,
+                          "sets": ["people"], "gap_samples": 2, "criteria": "사람 장면 전부와 빈 구간 2개"} | kw)
+
+
+def tool_result(chat, i, name):
+    m = next(m for m in reversed(chat.seen[i]) if isinstance(m, ToolMessage) and m.name == name)
+    return m.content.split("\n[비용]")[0]
+
+
+def test_check_all_refuses_finish_until_the_scope_is_covered(tmp_path, led, ws):  # noqa: F811
+    judge, calls = judge_of(tmp_path, led, answer=lambda ps: "no")
+    fin = ("finish", {"status": "not_found", "summary": "이 범위에서 못 찾음", "scene_ids": []})
+    gaps_q = "사람이 무거운 물건을 드나?"
+    chat = FakeChat([
+        ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, SCOPE()),
+        ai(fin),  # 거절: 아직 판단도 표본도 없다
+        ai(JUDGE(40)),
+        ai(("sample_gaps", {"n": 2})),
+        ai(("judge", {"question": gaps_q, "set": "gaps", "scene_ids": None, "limit": 40, "mode": "frame",
+                      "step_ms": 1000})),
+        ai(("coverage", {})),
+        ai(fin),
+    ])
+    v = run(make(chat, led, ws, tmp_path, judge=judge), "무거운 물건 든 사람 전부")
+    assert v["status"] == "done" and v["mode"] == "all"
+    scope_res = json.loads(tool_result(chat, 1, "set_scope"))
+    assert scope_res["scope"]["sets"] == ["people"] and len(scope_res["coverage"]["missing"]) == 2
+    refused = json.loads(tool_result(chat, 2, "finish"))
+    assert "기준을 아직 못 채웠다" in refused["error"] and "stopped" in refused["error"]
+    gaps = json.loads(tool_result(chat, 4, "sample_gaps"))
+    assert gaps["added"] == 2 and len(v["sets"]["gaps"]) == 2
+    cov = json.loads(tool_result(chat, 6, "coverage"))
+    assert cov["missing"] == [] and cov["gaps"]["upper_95"] == 0.776
+    r = v["result"]
+    assert r["status"] == "not_found" and r["mode"] == "all" and r["coverage"]["videos"][VIDEO]["judged"] == 2
+    assert len(calls) == 4 and Loop.budget_question(v) == "장면 4개 확인. 더 찾아볼까요?"
+
+
+def test_check_all_can_always_stop_with_partial_coverage(tmp_path, led, ws):  # noqa: F811
+    chat = FakeChat([ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, SCOPE()),
+                     ai(("finish", {"status": "stopped", "summary": "여기까지만 봤다", "scene_ids": []}))])
+    v = run(make(chat, led, ws, tmp_path), "x")
+    assert v["result"]["status"] == "stopped" and len(v["result"]["coverage"]["missing"]) == 2
+
+
+def test_scan_pose_saves_reuses_and_asks_when_long(tmp_path, led, ws, monkeypatch):  # noqa: F811
+    from cctv.finder import pose
+
+    runs = []
+
+    def fake_run_scan(source, todo, step, timeout_s):
+        runs.append((todo, step))
+        return [[s, [[0.9, 1, 2, 3, 4]]] for s, _ in todo], 12.5
+
+    monkeypatch.setattr(pose, "run_scan", fake_run_scan)
+    scan = ("scan_pose", {"videos": None, "start_ms": 0, "end_ms": 4000, "step_ms": 500})
+    chat = FakeChat([ai(scan), ai(("scan_pose", {"videos": [VIDEO], "start_ms": 2000, "end_ms": 8000, "step_ms": 500})),
+                     ai(text="끝")])
+    v = run(make(chat, led, ws, tmp_path), "x")
+    assert v["status"] == "answered"
+    assert runs == [([(0.0, 4000.0)], 500.0), ([(4000.0, 8000.0)], 500.0)]  # 두 번째는 훑은 곳을 뺀다
+    data = pose.load(pose.pose_path(VIDEO, ws.pose_dir))
+    assert pose.scanned(data, 500) == [(0.0, 8000.0)]
+    assert led.summary("s1")["gpu_s"] == 25.0
+    assert "/data/cache/pose/" + VIDEO + ".json" in ws.code_data(None, tmp_path / "m")
+    monkeypatch.setattr(type(ws), "pose_estimate_s", lambda self, args: 4000.0)
+    chat2 = FakeChat([ai(("scan_pose", {"videos": None, "start_ms": None, "end_ms": None, "step_ms": 500})),
+                      ai(text="끝")])
+    loop = Loop("s2", chat2, led, ws, out_dir=tmp_path / "r2")
+    q = run(loop, "x")["question"]
+    assert q["kind"] == "gpu" and q["message"] == "자세 훑기에 약 67분 걸릴 것 같아요. 진행할까요?"
+    v = run(loop, "x", reply={"ok": False})
+    assert v["status"] == "answered" and "허락하지" in tool_result(chat2, 1, "scan_pose") and len(runs) == 2

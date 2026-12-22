@@ -1,4 +1,5 @@
-"""새 검색에서 계획 LLM이 부르는 도구: overview, look, rank, judge, run_code, show, ask, set_mode, finish.
+"""새 검색에서 계획 LLM이 부르는 도구: overview, look, rank, judge, run_code, scan_pose, set_scope, coverage,
+sample_gaps, show, ask, set_mode, finish.
 
 judge만 따로 LLM을 불러 돈이 든다(judge.py). look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다.
 도구 결과는 계획 LLM이 읽을 짧은 글(JSON)이고, 장면은 번호로 넘긴다. 장면 전체는 루프 상태에 쌓아 두고
@@ -13,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from cctv.clip_index import KINDS, MOTION, TRACK, WHOLE, ClipIndex, load_index
-from cctv.finder import photos
+from cctv.finder import photos, pose
 from cctv.finder.photos import Scene
 from cctv.track import load_tracks
 from cctv.video import camera_key, start_time_or_none
@@ -79,6 +80,29 @@ TOOLS = [
          "gpu": {"type": "boolean"},
          "name": {"type": ["string", "null"], "description": "scenes를 담을 묶음 이름"}},
         ["purpose", "code", "videos", "timeout_s", "gpu", "name"]),
+    _fn("scan_pose", "고른 영상·구간에서 일정 간격으로 YOLO 자세 모델(사람 상자 + 관절 17개)을 돌려 저장한다. "
+        "돈은 들지 않고 GPU 시간이 든다(1시간 영상 0.5초 간격에 약 5분). 이미 훑은 구간은 다시 하지 않고, "
+        "다음 검색에서도 다시 쓴다. 결과는 run_code에서 manifest의 pose 경로로 읽는다. 30분을 넘을 것 같으면 먼저 묻는다.",
+        {"videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
+         "start_ms": {"type": ["number", "null"]}, "end_ms": {"type": ["number", "null"]},
+         "step_ms": {"type": "number", "description": "간격 ms(200~2000). 손 동작은 짧게"}},
+        ["videos", "start_ms", "end_ms", "step_ms"]),
+    _fn("set_scope", "끝까지 확인(all)에서 '다 봤다'의 기준을 정한다: 볼 영상과 시간 구간, 훑기 방식, 빠짐없이 판단할 "
+        "장면 묶음, 빈 구간 표본 수. 이 기준을 다 채우기 전에는 finish(candidates/not_found)가 거절된다.",
+        {"videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
+         "start_ms": {"type": ["number", "null"]}, "end_ms": {"type": ["number", "null"]},
+         "scan": {"type": "string", "enum": ["pose", "tracks"],
+                  "description": "pose: scan_pose로 훑어야 함, tracks: 준비 단계 YOLO 훑기로 충분"},
+         "step_ms": {"type": "number", "description": "pose일 때 필요한 훑기 간격"},
+         "sets": {"type": "array", "items": {"type": "string"}, "description": "모든 장면을 판단해야 할 묶음"},
+         "gap_samples": {"type": "integer", "description": "빈 구간 표본 수(기본 20)"},
+         "criteria": {"type": "string", "description": "사람이 읽을 기준 설명"}},
+        ["videos", "start_ms", "end_ms", "scan", "step_ms", "sets", "gap_samples", "criteria"]),
+    _fn("coverage", "지금까지 본 범위를 층별로 센다(훑음 → 장면으로 잡힘 → 판단함 → 보여 줌)와 끝까지 확인에 남은 조건. "
+        "돈이 들지 않는다.", {}, []),
+    _fn("sample_gaps", "범위 안에서 잡힌 장면이 덮지 않은 시간 중 무작위로 짧은 장면을 골라 'gaps' 묶음에 더한다. "
+        "judge(mode=frame)로 보고, 하나도 안 나오면 놓쳤을 수 있는 비율의 상한을 결과에 쓴다.",
+        {"n": {"type": "integer", "description": "표본 수(1~60)"}}, ["n"]),
     _fn("show", "후보 장면을 지금 사람에게 보여 준다(검색은 계속된다). 하나 찾기에서 그럴듯한 후보가 나오면 바로 쓴다.",
         {"scene_ids": {"type": "array", "items": {"type": "string"}}, "note": {"type": "string"}},
         ["scene_ids", "note"]),
@@ -105,6 +129,7 @@ class Workspace:
         self._indexes: dict[str, ClipIndex] = {}
         self._probe: dict[str, tuple] = {}
         self._tracks: dict[str, dict] = {}
+        self.pose_dir = cache / "pose"
 
     # --- 영상 정보 ---
 
@@ -185,6 +210,50 @@ class Workspace:
         photos.make(ps, self.source)
         return ps
 
+    # --- scan_pose ---
+
+    def pose_todo(self, videos: list[str] | None, start_ms: float | None, end_ms: float | None,
+                  step_ms: float) -> dict[str, list]:
+        """영상마다 아직 이 간격으로 훑지 않은 구간."""
+        from cctv.finder.coverage import video_range
+
+        out = {}
+        for v in videos or self.videos:
+            self._check(v)
+            try:
+                _, dur = self.probe(v)
+            except OSError:
+                continue
+            r = video_range({"start_ms": start_ms, "end_ms": end_ms}, dur)
+            out[v] = pose.subtract([r], pose.scanned(pose.load(pose.pose_path(v, self.pose_dir)), step_ms))
+        return out
+
+    def pose_estimate_s(self, args: dict) -> float:
+        step = _clamp_step(args.get("step_ms"))
+        todo = self.pose_todo(args.get("videos"), args.get("start_ms"), args.get("end_ms"), step)
+        return sum(pose.estimate_s(iv, step) for iv in todo.values())
+
+    def scan_pose(self, args: dict, timeout_s: float) -> tuple[dict, float]:
+        """(결과, GPU 초)."""
+        step = _clamp_step(args.get("step_ms"))
+        todo = self.pose_todo(args.get("videos"), args.get("start_ms"), args.get("end_ms"), step)
+        res, gpu_s = {}, 0.0
+        for v, iv in todo.items():
+            path = pose.pose_path(v, self.pose_dir)
+            data = pose.load(path)
+            item = {"scanned_now_s": round(pose.total(iv) / 1000, 1)}
+            if iv:
+                samples, secs = pose.run_scan(self.source(v), iv, step, timeout_s)
+                gpu_s += secs
+                for s, e in iv:
+                    data = pose.merge(data, [x for x in samples if s <= x[0] <= e], s, e, step)
+                pose.save(path, data)
+                item["seconds"] = round(secs, 1)
+            item["samples_total"] = len(data["samples"])
+            item["samples_with_people"] = sum(bool(d) for _, d in data["samples"])
+            res[v] = item
+        return {"step_ms": step, "videos": res}, gpu_s
+
     # --- run_code ---
 
     def code_data(self, videos: list[str] | None, manifest_dir: Path) -> dict[str, Path]:
@@ -194,7 +263,10 @@ class Workspace:
             self._check(v)
         data: dict[str, Path] = {}
         manifest: dict = {"videos": {}, "note": "시각은 영상 안 ms. 트랙 boxes는 [ms, x1, y1, x2, y2]. "
-                          "sweep samples는 [ms, [[cls, conf, x1, y1, x2, y2, static], ...]]."}
+                          "sweep samples는 [ms, [[cls, conf, x1, y1, x2, y2, static], ...]]. "
+                          "pose samples는 [ms, [[conf, x1, y1, x2, y2, 관절 17개 × (x, y, 확신도 0~100)], ...]] "
+                          "(COCO 순서: 코, 왼눈, 오른눈, 왼귀, 오른귀, 왼어깨, 오른어깨, 왼팔꿈치, 오른팔꿈치, 왼손목, "
+                          "오른손목, 왼엉덩이, 오른엉덩이, 왼무릎, 오른무릎, 왼발목, 오른발목), scanned는 [[시작, 끝, 간격]]."}
         for v in vids:
             try:
                 src = self.source(v)
@@ -212,6 +284,10 @@ class Workspace:
                 if f.exists():
                     item[k] = f"/data/cache/{rel}"
                     data[item[k]] = f
+            pf = pose.pose_path(v, self.pose_dir)
+            if pf.exists():
+                item["pose"] = f"/data/cache/pose/{v}.json"
+                data[item["pose"]] = pf
             manifest["videos"][v] = item
         text = json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True)
         manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -364,3 +440,7 @@ def scene_rows(scenes: list[Scene], limit: int = MAX_SHOW) -> list[dict]:
         r |= {k: sc.extra[k] for k in ("score",) if k in sc.extra}
         rows.append(r)
     return rows
+
+
+def _clamp_step(step) -> float:
+    return max(200.0, min(2000.0, float(step or 500)))

@@ -59,7 +59,8 @@ def ws(tmp_path):
 
 def test_tool_schemas_are_strict():
     names = [t["name"] for t in TOOLS]
-    assert names == ["overview", "look", "rank", "judge", "run_code", "show", "ask", "set_mode", "finish"]
+    assert names == ["overview", "look", "rank", "judge", "run_code", "scan_pose", "set_scope", "coverage",
+                     "sample_gaps", "show", "ask", "set_mode", "finish"]
     for t in TOOLS:
         p = t["parameters"]
         assert p["additionalProperties"] is False and set(p["required"]) == set(p["properties"])

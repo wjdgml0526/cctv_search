@@ -38,6 +38,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
 from cctv.finder.cost import Ledger, OverBudget
+from cctv.finder.coverage import GAP_DEFAULT, coverage, sample_gaps, scope_scene_ids
 from cctv.finder.judge import Judge
 from cctv.finder.photos import Scene
 from cctv.finder.sandbox import ASK_OVER_S, Sandbox
@@ -65,6 +66,10 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
   one이면 그럴듯한 후보가 나오는 대로 show로 보여 주고, 충분하면 finish한다.
 - rank와 judge로 풀기 어려운 조건(시간 순서, 위치, 머문 시간, 사람 수 세기 등)은 run_code로 전처리 결과를
   계산해 장면 묶음을 만든다. 돈은 들지 않지만 GPU 작업은 오래 걸릴 수 있으니 필요한 만큼만 쓴다.
+- all이면 set_scope로 '다 봤다'의 기준(범위, 훑기 방식, 다 판단할 묶음, 빈 구간 표본 수)을 정하고, 필요하면
+  scan_pose로 훑고, run_code로 장면을 잡고, 묶음을 judge로 다 보고, sample_gaps 표본을 judge로 본다.
+  coverage로 남은 조건을 확인한다. 기준을 못 채우면 finish(candidates/not_found)는 거절되고 stopped로만 끝낼 수 있다.
+  결과는 '없었다'가 아니라 '이 범위에서 이 방법으로는 찾지 못했다'로 쓴다.
 - 사람이 확인하기 전에는 찾았다고 단정하지 않는다. finish의 summary에는 본 범위와 보지 않은 것을 함께 적는다.
 - 사용자에게 보이는 글은 한국어로 쓴다."""
 
@@ -90,6 +95,7 @@ class State(TypedDict, total=False):
     replies: Annotated[dict, _merge]  # ask 도구 호출 id → 사람의 답
     asks: int  # 비용을 물은 횟수(한도 올리기를 두 번 적지 않는 열쇠)
     finishing: bool  # 사람이 그만하기로 했다
+    scope: dict | None  # 끝까지 확인의 범위와 기준(set_scope)
     final_calls: int
 
 
@@ -262,16 +268,58 @@ class Loop:
             if args["mode"] not in ("one", "all"):
                 raise ValueError(f"없는 방식: {args['mode']}")
             return {"mode": args["mode"]}, {"mode": args["mode"]}
+        if name == "scan_pose":
+            if self._needs_ok(tc_of(name, args)) and s.get("replies", {}).get(call_id) != "ok":
+                return {"error": "사람이 이 긴 GPU 작업을 허락하지 않았다. 구간을 줄이거나 다른 방법을 쓴다."}, {}
+            res, gpu_s = self.ws.scan_pose(args, timeout_s=max(600.0, 3 * self.ws.pose_estimate_s(args)))
+            if gpu_s:
+                self.ledger.add_gpu(self.id, "scan_pose", gpu_s, note=json.dumps(args, ensure_ascii=False)[:200])
+            return res, {}
+        if name == "set_scope":
+            vids = args.get("videos") or self.ws.videos
+            for v in vids:
+                self.ws._check(v)
+            scope = {"videos": list(vids), "start_ms": args.get("start_ms"), "end_ms": args.get("end_ms"),
+                     "scan": args.get("scan", "tracks"), "step_ms": float(args.get("step_ms") or 500),
+                     "sets": list(args.get("sets") or []), "criteria": args.get("criteria", ""),
+                     "gap_samples": max(0, int(args.get("gap_samples") if args.get("gap_samples") is not None
+                                              else GAP_DEFAULT))}
+            out["scope"] = scope
+            return {"scope": scope, "coverage": coverage(self._view(s, out), self.ws)}, {}
+        if name == "coverage":
+            return coverage(self._view(s, out), self.ws), {}
+        if name == "sample_gaps":
+            view = self._view(s, out)
+            have = view.get("sets", {}).get("gaps", [])
+            n = max(1, min(int(args.get("n") or 20), 60))
+            got = [sc for sc in sample_gaps(view, self.ws, n, f"{self.id}:{len(have)}")
+                   if sc.id not in set(have)]
+            out["scenes"] |= {sc.id: sc.to_dict() for sc in got}
+            out["sets"] |= {"gaps": have + [sc.id for sc in got]}
+            return {"set": "gaps", "added": len(got), "total": len(have) + len(got), "top": scene_rows(got)}, {}
         if name == "finish":
             known = self._known(s, out)
             ids = [i for i in args.get("scene_ids", []) if i in known]
             unknown = [i for i in args.get("scene_ids", []) if i not in known]
+            view = self._view(s, out)
+            cov = coverage(view, self.ws) if view.get("scope") else None
+            if view.get("mode") == "all" and args["status"] in ("candidates", "not_found"):
+                missing = cov["missing"] if cov else coverage(view, self.ws)["missing"]
+                if missing:
+                    raise ValueError("끝까지 확인의 기준을 아직 못 채웠다: " + "; ".join(missing)
+                                     + ". 다 채우거나, status='stopped'로 '여기까지만 봤다'고 끝낸다.")
             result = {"status": args["status"], "summary": args.get("summary", ""), "scene_ids": ids,
-                      "scenes": [known[i] for i in ids]}
+                      "scenes": [known[i] for i in ids], "mode": view.get("mode", ""), "coverage": cov}
             if unknown:
                 result["unknown_ids"] = unknown
             return {"ok": True, "unknown_ids": unknown}, {"status": "done", "result": result}
         raise ValueError(f"없는 도구: {name}")
+
+    def _view(self, s: State, out: dict) -> dict:
+        """이번 도구 마디에서 바뀐 것까지 합친 상태(범위 계산용)."""
+        return {**s, "scenes": self._known(s, out), "sets": {**s.get("sets", {}), **out["sets"]},
+                "verdicts": {**s.get("verdicts", {}), **out["verdicts"]}, "shown": {**s.get("shown", {}), **out["shown"]},
+                "scope": out.get("scope", s.get("scope")), "mode": out.get("mode", s.get("mode", ""))}
 
     def _judge(self, args: dict, s: State, out: dict) -> dict:
         if self.judge is None:
@@ -322,7 +370,7 @@ class Loop:
     def _run_code(self, args: dict, call_id: str, s: State, out: dict) -> dict:
         if self.sandbox is None:
             raise RuntimeError("격리 실행 환경이 없다")
-        if self._needs_ok(args) and s.get("replies", {}).get(call_id) != "ok":
+        if self._needs_ok(tc_of("run_code", args)) and s.get("replies", {}).get(call_id) != "ok":
             return {"error": "사람이 이 긴 GPU 작업을 허락하지 않았다. 더 짧게 나누거나 다른 방법을 쓴다."}
         data = self.ws.code_data(args.get("videos"), self.dir / "code")
         gpu = bool(args.get("gpu"))
@@ -342,9 +390,21 @@ class Loop:
                 res["set"]["rejected"] = bad[:20]
         return res
 
-    @staticmethod
-    def _needs_ok(args: dict) -> bool:
-        return bool(args.get("gpu")) and int(args.get("timeout_s") or 0) > ASK_OVER_S
+    def _gpu_minutes(self, tc: dict) -> int:
+        """사람에게 물어야 할 GPU 작업이면 예상(최대) 분, 아니면 0."""
+        args = tc.get("args", {})
+        if tc["name"] == "run_code" and args.get("gpu") and int(args.get("timeout_s") or 0) > ASK_OVER_S:
+            return round(int(args["timeout_s"]) / 60)
+        if tc["name"] == "scan_pose":
+            try:
+                est = self.ws.pose_estimate_s(args)
+            except (OSError, ValueError):
+                return 0
+            return round(est / 60) if est > ASK_OVER_S else 0
+        return 0
+
+    def _needs_ok(self, tc: dict) -> bool:
+        return self._gpu_minutes(tc) > 0
 
     def ask(self, s: State) -> dict:
         """사람에게 묻는다. interrupt 앞에는 부작용이 없어야 한다(이어 할 때 이 마디가 처음부터 다시 돈다)."""
@@ -370,10 +430,12 @@ class Loop:
             return upd
         tc = self._open_ask(s)
         args = tc.get("args", {})
-        if tc["name"] == "run_code":
-            mins = round(int(args.get("timeout_s") or 0) / 60)
-            reply = interrupt({"kind": "gpu", "message": f"GPU 작업이 최대 {mins}분 걸릴 수 있어요. 진행할까요?",
-                               "detail": str(args.get("purpose", "")), "options": ["진행", "취소"],
+        if tc["name"] in ("run_code", "scan_pose"):
+            mins = self._gpu_minutes(tc)
+            msg = (f"GPU 작업이 최대 {mins}분 걸릴 수 있어요. 진행할까요?" if tc["name"] == "run_code"
+                   else f"자세 훑기에 약 {mins}분 걸릴 것 같아요. 진행할까요?")
+            reply = interrupt({"kind": "gpu", "message": msg,
+                               "detail": str(args.get("purpose", "자세 훑기")), "options": ["진행", "취소"],
                                "mode": s.get("mode", "")})
             self.trace("gpu_ok", ok=bool(reply.get("ok")), call=tc["id"])
             return {"replies": {tc["id"]: "ok" if reply.get("ok") else "no"}}
@@ -399,20 +461,19 @@ class Loop:
     def budget_question(s: State) -> str:
         """사람에게 보이는 비용 질문. 금액은 넣지 않는다."""
         judged = set(s.get("verdicts", {}))
-        listed = {i for ids in s.get("sets", {}).values() for i in ids}
+        listed = set(scope_scene_ids(s)) if s.get("scope") else {i for ids in s.get("sets", {}).values() for i in ids}
         left = len(listed - judged)
         return f"장면 {len(judged)}개 확인, {left}개 남음. 더 찾아볼까요?" if left else \
             f"장면 {len(judged)}개 확인. 더 찾아볼까요?"
 
-    @staticmethod
-    def _open_ask(s: State) -> dict | None:
-        """마지막 계획 답에서 사람의 답이 필요한데 아직 못 받은 첫 호출(ask, 긴 GPU run_code)."""
+    def _open_ask(self, s: State) -> dict | None:
+        """마지막 계획 답에서 사람의 답이 필요한데 아직 못 받은 첫 호출(ask, 긴 GPU 작업)."""
         last = s["messages"][-1]
         if not isinstance(last, AIMessage):
             return None
         done = s.get("replies", {})
         return next((tc for tc in last.tool_calls if tc["id"] not in done and (
-            tc["name"] == "ask" or (tc["name"] == "run_code" and Loop._needs_ok(tc.get("args", {}))))), None)
+            tc["name"] == "ask" or self._needs_ok(tc))), None)
 
     def fallback(self, s: State, status: str) -> dict:
         """계획 LLM이 finish를 못 부르고 끝날 때의 결과: 보여 준 장면과 yes 판단 장면."""
@@ -420,7 +481,8 @@ class Loop:
         ids = list(s.get("shown", {}))
         ids += [i for i, v in s.get("verdicts", {}).items() if v.get("answer") == "yes" and i not in ids]
         ids = [i for i in ids if i in known]
-        return {"status": status, "summary": "", "scene_ids": ids, "scenes": [known[i] for i in ids]}
+        return {"status": status, "summary": "", "scene_ids": ids, "scenes": [known[i] for i in ids],
+                "mode": s.get("mode", ""), "coverage": coverage(s, self.ws) if s.get("scope") else None}
 
     # --- 그래프 ---
 
@@ -464,6 +526,10 @@ class Loop:
         g.add_conditional_edges("ask", self._after_ask, ["plan", "tools", "ask"])
         g.add_edge("answered", END)
         return g.compile(checkpointer=checkpointer)
+
+
+def tc_of(name: str, args: dict) -> dict:
+    return {"name": name, "args": args}
 
 
 def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, reply: dict | None = None) -> dict:
