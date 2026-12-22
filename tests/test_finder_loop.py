@@ -329,14 +329,22 @@ def tool_result(chat, i, name):
     return m.content.split("\n[비용]")[0]
 
 
+def ALL_SET():
+    """run_code가 영상 전체에서 빠짐없이 뽑은 묶음 people_all(장면 2개)."""
+    return FakeSandbox({"scenes": [{"video": VIDEO, "start_ms": 1000, "end_ms": 2000, "box": None},
+                                   {"video": VIDEO, "start_ms": 3000, "end_ms": 4000, "box": None}]})
+
+
 def test_check_all_refuses_finish_until_the_scope_is_covered(tmp_path, led, ws):  # noqa: F811
     judge, calls = judge_of(tmp_path, led, answer=lambda ps: "no")
     fin = ("finish", {"status": "not_found", "summary": "이 범위에서 못 찾음", "scene_ids": []})
     gaps_q = "사람이 무거운 물건을 드나?"
     chat = FakeChat([
-        ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, SCOPE()),
+        ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, CODE(name="people_all"), SCOPE(),
+           SCOPE(sets=["people_all"])),
         ai(fin),  # 거절: 아직 판단도 표본도 없다
-        ai(JUDGE(40)),
+        ai(("judge", {"question": "상자를 드나?", "set": "people_all", "scene_ids": None, "limit": 40,
+                      "mode": "crop", "step_ms": 1000})),
         ai(("sample_gaps", {"n": 2})),
         ai(("judge", {"question": gaps_q, "set": "gaps", "scene_ids": None, "limit": 40, "mode": "frame",
                       "step_ms": 1000})),
@@ -344,13 +352,14 @@ def test_check_all_refuses_finish_until_the_scope_is_covered(tmp_path, led, ws):
         ai(fin),  # 기준은 채웠다: 그래도 못 찾았으니 먼저 묻는다
         ai(fin),
     ])
-    loop = make(chat, led, ws, tmp_path, judge=judge)
+    loop = make(chat, led, ws, tmp_path, judge=judge, sandbox=ALL_SET())
     v = run(loop, "무거운 물건 든 사람 전부")
     assert v["question"]["message"] == "장면 4개 확인. 아직 못 찾았어요. 더 찾아볼까요?"
     v = run(loop, "x", reply={"more": False})
     assert v["status"] == "done" and v["mode"] == "all"
-    scope_res = json.loads(tool_result(chat, 1, "set_scope"))
-    assert scope_res["scope"]["sets"] == ["people"] and len(scope_res["coverage"]["missing"]) == 2
+    scopes = [json.loads(m.content) for m in chat.seen[1] if isinstance(m, ToolMessage) and m.name == "set_scope"]
+    assert "일부만 담은 묶음" in scopes[0]["error"] and "rank" in scopes[0]["error"]  # rank 상위 300개는 안 된다
+    assert scopes[1]["scope"]["sets"] == ["people_all"] and len(scopes[1]["coverage"]["missing"]) == 2
     refused = json.loads(tool_result(chat, 2, "finish"))
     assert "기준을 아직 못 채웠다" in refused["error"] and "stopped" in refused["error"]
     gaps = json.loads(tool_result(chat, 4, "sample_gaps"))
@@ -362,13 +371,49 @@ def test_check_all_refuses_finish_until_the_scope_is_covered(tmp_path, led, ws):
     assert len(calls) == 4 and Loop.budget_question(v) == "장면 4개 확인. 더 찾아볼까요?"
 
 
+def test_check_all_needs_a_set_and_unsure_scenes_must_be_resolved(tmp_path, led, ws):  # noqa: F811
+    judge, _ = judge_of(tmp_path, led, answer=lambda ps: "unsure")
+    chat = FakeChat([
+        ai(("set_mode", {"mode": "all", "reason": "전부"}), CODE(name="people_all"), SCOPE(sets=[]),
+           SCOPE(sets=["people_all"], gap_samples=0)),
+        ai(("judge", {"question": "상자를 드나?", "set": "people_all", "scene_ids": None, "limit": 40,
+                      "mode": "crop", "step_ms": 1000}), ("coverage", {})),
+        ai(text="끝"),
+    ])
+    loop = make(chat, led, ws, tmp_path, judge=judge, sandbox=ALL_SET())
+    first = run(loop, "x")
+    scopes = [json.loads(m.content) for m in chat.seen[1] if isinstance(m, ToolMessage) and m.name == "set_scope"]
+    assert "하나 이상 필요" in scopes[0]["error"]
+    cov = json.loads(tool_result(chat, 2, "coverage"))
+    assert cov["unsure"] == 2 and any("모름으로 남은 장면 2개" in m for m in cov["missing"])
+    jr = json.loads(tool_result(chat, 2, "judge"))
+    assert "모름이" not in jr.get("note", "")  # 5개 미만이면 안내하지 않는다
+    assert first["status"] == "answered"
+    from cctv.finder.coverage import coverage
+    after = {**first, "shown": dict.fromkeys(first["sets"]["people_all"], "")}
+    assert coverage(after, ws)["missing"] == []  # 사람에게 보여 주면 다 본 것으로 친다
+
+
 def test_check_all_can_always_stop_with_partial_coverage(tmp_path, led, ws):  # noqa: F811
     stop = ("finish", {"status": "stopped", "summary": "여기까지만 봤다", "scene_ids": []})
-    chat = FakeChat([ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, SCOPE()), ai(stop), ai(stop)])
-    loop = make(chat, led, ws, tmp_path)
+    chat = FakeChat([ai(("set_mode", {"mode": "all", "reason": "전부"}), CODE(name="people_all"),
+                        SCOPE(sets=["people_all"])), ai(stop), ai(stop)])
+    loop = make(chat, led, ws, tmp_path, sandbox=ALL_SET())
     assert run(loop, "x")["question"]["kind"] == "budget"  # 멈추기 전에도 묻는다
     v = run(loop, "x", reply={"more": False})
     assert v["result"]["status"] == "stopped" and len(v["result"]["coverage"]["missing"]) == 2
+
+
+def test_many_unsure_answers_get_a_hint(tmp_path, led, ws):  # noqa: F811
+    judge, _ = judge_of(tmp_path, led, answer=lambda ps: "unsure")
+    sb = FakeSandbox({"scenes": [{"video": VIDEO, "start_ms": 1000 * i, "end_ms": 1000 * i + 900, "box": None}
+                                 for i in range(6)]})
+    chat = FakeChat([ai(CODE(name="six")), ai(("judge", {"question": "q", "set": "six", "scene_ids": None,
+                                                          "limit": 40, "mode": "frame", "step_ms": 500})),
+                     ai(text="끝")])
+    run(make(chat, led, ws, tmp_path, judge=judge, sandbox=sb), "x")
+    jr = json.loads(tool_result(chat, 2, "judge"))
+    assert jr["judged"] == 6 and "모름이 6개 중 6개" in jr["note"] and "show" in jr["note"]
 
 
 def test_scan_pose_saves_reuses_and_asks_when_long(tmp_path, led, ws, monkeypatch):  # noqa: F811

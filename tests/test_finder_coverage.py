@@ -39,7 +39,7 @@ def test_layers_and_missing(tmp_path):
     c = coverage(st, FakeWS(tmp_path))
     v = c["videos"][V]
     assert v == {"range_s": 60.0, "scanned_s": 60.0, "caught": 2, "caught_s": 4.0, "judged": 1, "shown": 0}
-    assert c["missing"] == ["범위 묶음에서 아직 판단하지 않은 장면 1개", "빈 구간 표본 판단 0/2개(sample_gaps → judge)"]
+    assert c["missing"] == ["범위 묶음에서 아직 판단하지 않은 장면 1개", "빈 구간 표본 판단 0/2개(예/아니오로 답한 것만 센다. sample_gaps → judge)"]
     other = tmp_path / "x"
     other.mkdir()
     no_sweep = coverage(st, FakeWS(other, sweep=False))
@@ -66,7 +66,7 @@ def test_gaps_avoid_caught_scenes_and_bound(tmp_path):
     st2 = state(scope(), [a, *g], {"a": [a.id], "gaps": [s.id for s in g]},
                 {a.id: {"answer": "no"}} | {s.id: {"answer": "no"} for s in g})
     c = coverage(st2, ws)
-    assert c["missing"] == [] and c["gaps"] == {"samples": 5, "hits": 0, "need": 2, "upper_95": 0.451}
+    assert c["missing"] == [] and c["gaps"] == {"samples": 5, "hits": 0, "need": 2, "unsure": 0, "upper_95": 0.451}
     json.dumps(c)
 
 

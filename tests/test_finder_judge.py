@@ -68,7 +68,7 @@ def test_judges_in_order_and_reuses_answers(parts, tmp_path):
 
 def test_budget_stops_sending_and_reports_skipped(tmp_path):
     led = Ledger(tmp_path / "cost.sqlite", PRICES)
-    led.open_search("s1", 60)  # 남김 50원 → 10원. 판단 하나 예약 약 8.5원, 실제 1.5원 → 두 개까지
+    led.open_search("s1", 61)  # 남김 50원 → 11원. 판단 하나 예약 약 9원, 실제 1.5원 → 두 개까지
     r = Judge("s1", FakeModel(), led, Answers(tmp_path / "a.sqlite"), workers=1).run([item(i) for i in range(4)], "q")
     assert r.budget_hit and len(r.verdicts) == 2 and len(r.skipped) == 2
     assert led.summary("s1")["pending"] == 0

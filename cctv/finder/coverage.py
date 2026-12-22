@@ -74,15 +74,21 @@ def coverage(state: dict, ws) -> dict:
     unjudged = [i for i in ids if i not in verdicts]
     if unjudged:
         missing.append(f"범위 묶음에서 아직 판단하지 않은 장면 {len(unjudged)}개")
+    unsure = [i for i in ids if verdicts.get(i, {}).get("answer") == "unsure" and i not in shown]
+    if unsure:
+        missing.append(f"모름으로 남은 장면 {len(unsure)}개(간격을 줄이거나 크게 보거나 질문을 바꿔 다시 judge하거나, "
+                       "show로 사람에게 보여 준다)")
     need = int(scope.get("gap_samples", GAP_DEFAULT))
-    gj = [i for i in gap_ids if i in verdicts]
+    gj = [i for i in gap_ids if verdicts.get(i, {}).get("answer") in ("yes", "no")]  # 모름은 표본으로 세지 않는다
+    gap_unsure = sum(verdicts.get(i, {}).get("answer") == "unsure" for i in gap_ids)
     hits = [i for i in gj if verdicts[i].get("answer") == "yes"]
     if len(gj) < need:
-        missing.append(f"빈 구간 표본 판단 {len(gj)}/{need}개(sample_gaps → judge)")
-    gaps = {"samples": len(gj), "hits": len(hits), "need": need}
+        missing.append(f"빈 구간 표본 판단 {len(gj)}/{need}개(예/아니오로 답한 것만 센다. sample_gaps → judge)")
+    gaps = {"samples": len(gj), "hits": len(hits), "need": need, "unsure": gap_unsure}
     if gj and not hits:
         gaps["upper_95"] = upper_95(len(gj))
-    return {"scope": scope, "videos": per, "unjudged": len(unjudged), "gaps": gaps, "missing": missing}
+    return {"scope": scope, "videos": per, "unjudged": len(unjudged), "unsure": len(unsure), "gaps": gaps,
+            "missing": missing}
 
 
 def sample_gaps(state: dict, ws, n: int, seed: str) -> list[Scene]:

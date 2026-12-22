@@ -42,7 +42,7 @@ from cctv.finder.coverage import GAP_DEFAULT, coverage, sample_gaps, scope_scene
 from cctv.finder.judge import Judge
 from cctv.finder.photos import Scene
 from cctv.finder.sandbox import ASK_OVER_S, Sandbox
-from cctv.finder.tools import MAX_JUDGE, TOOLS, Workspace, scene_rows
+from cctv.finder.tools import MAX_CODE_SCENES, MAX_JUDGE, TOOLS, Workspace, scene_rows
 
 MODEL = "gpt-6.1-terra"
 MAX_STEPS = 40
@@ -64,6 +64,12 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
   - 애매하면 all로 한다.
 - 구역 이름은 모델이 붙인 것이라 틀릴 수 있다. 위치가 중요하면 look으로 화면을 보고 확인한다.
 - rank 점수는 순서를 정하는 단서일 뿐이다. 점수가 높아도 정답이 아닐 수 있고, 낮아도 정답일 수 있다.
+- 손동작(물건을 집기·넣기, 손 뻗기)은 rank(CLIP 문구 유사도)로 잘 잡히지 않는다. 먼저 look으로 대상 위치(예:
+  진열장)를 화면 좌표로 확인하고, scan_pose로 자세를 훑고, run_code로 손목이 그 위치에 닿은 순간이나 사람 수 같은
+  조건으로 장면을 좁힌 뒤 judge한다. 구역 이름에 찾는 물건이 없으면 look으로 위치부터 본다.
+- judge 질문은 무엇이 보이면 yes인지 구체적으로 쓴다. '불분명하면 unsure' 같은 말은 넣지 않는다(판단자가 이미
+  안다). 모름이 많으면 같은 방법으로 더 보지 말고 step_ms를 줄이거나 crop으로 크게 보거나 질문을 바꾸고,
+  그럴듯한 모름 장면은 show로 사람에게 보여 준다.
 - 장면은 번호(id)로 가리킨다. 도구 결과에 없는 번호를 지어내지 않는다.
 - 처음에 set_mode로 one(하나 찾으면 끝) 또는 all(빠짐없이 확인)을 정한다. 사용자가 바꾸면 따른다.
 - judge는 돈이 든다. 점수 순 위쪽부터 조금씩(예: 10~20장면) 보고, 결과를 보고 다음을 정한다.
@@ -72,8 +78,9 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
   사용자가 더 찾기를 고르면 아직 쓰지 않은 방법으로 이어 간다. 사용자가 그만하기로 하면 그때 finish로 정리한다.
 - rank와 judge로 풀기 어려운 조건(시간 순서, 위치, 머문 시간, 사람 수 세기 등)은 run_code로 전처리 결과를
   계산해 장면 묶음을 만든다. 돈은 들지 않지만 GPU 작업은 오래 걸릴 수 있으니 필요한 만큼만 쓴다.
-- all이면 set_scope로 '다 봤다'의 기준(범위, 훑기 방식, 다 판단할 묶음, 빈 구간 표본 수)을 정하고, 필요하면
-  scan_pose로 훑고, run_code로 장면을 잡고, 묶음을 judge로 다 보고, sample_gaps 표본을 judge로 본다.
+- all이면 먼저 run_code로 영상 전체에서 조건에 맞는 장면을 빠짐없이 뽑고(필요하면 scan_pose로 먼저 훑는다),
+  set_scope로 '다 봤다'의 기준(범위, 훑기 방식, 그 묶음, 빈 구간 표본 수)을 정한다. rank 묶음은 유사도 상위
+  일부라 기준이 될 수 없다. 묶음을 judge로 다 보고, 모름은 다시 보거나 show하고, sample_gaps 표본을 judge로 본다.
   coverage로 남은 조건을 확인한다. 기준을 못 채우면 finish(candidates/not_found)는 거절된다.
   결과는 '없었다'가 아니라 '이 범위에서 이 방법으로는 찾지 못했다'로 쓴다.
 - 사람이 확인하기 전에는 찾았다고 단정하지 않는다. finish의 summary에는 본 범위와 보지 않은 것을 함께 적는다.
@@ -96,6 +103,7 @@ class State(TypedDict, total=False):
     added_chars: Annotated[int, add]  # 그 뒤에 더한 글자 수
     verdicts: Annotated[dict, _merge]  # 장면 번호 → {question, answer, reason, at_ms}(마지막 판단)
     shown: Annotated[dict, _merge]  # 사람에게 보여 준 장면 번호 → 메모
+    partial: Annotated[dict, _merge]  # 일부만 담은 묶음 이름 → 이유(끝까지 확인의 범위로 못 쓴다)
     mode: str  # one / all / ""(아직)
     pending: dict | None  # {"kind": "budget"}: ask가 물을 것
     replies: Annotated[dict, _merge]  # ask 도구 호출 id → 사람의 답
@@ -239,7 +247,7 @@ class Loop:
 
     def tools(self, s: State) -> dict:
         ai: AIMessage = s["messages"][-1]
-        out: dict[str, Any] = {"messages": [], "scenes": {}, "sets": {}, "verdicts": {}, "shown": {}}
+        out: dict[str, Any] = {"messages": [], "scenes": {}, "sets": {}, "verdicts": {}, "shown": {}, "partial": {}}
         images: list = []
         for tc in ai.tool_calls:
             name, args = tc["name"], tc.get("args", {})
@@ -278,6 +286,7 @@ class Loop:
             set_name = args.get("name") or f"rank{len(s.get('sets', {})) + len(out['sets']) + 1}"
             out["scenes"] |= {sc.id: sc.to_dict() for sc in scenes}
             out["sets"] |= {set_name: [sc.id for sc in scenes]}
+            out["partial"] |= {set_name: f"rank: 유사도 상위 {len(scenes)}개만 담았다"}
             res = {"set": set_name, "count": len(scenes), "top": scene_rows(scenes)}
             if missing:
                 res["no_clip_index"] = missing
@@ -308,9 +317,20 @@ class Loop:
             vids = args.get("videos") or self.ws.videos
             for v in vids:
                 self.ws._check(v)
+            sets = {**s.get("sets", {}), **out["sets"]}
+            partial = {**s.get("partial", {}), **out["partial"]}
+            names = list(args.get("sets") or [])
+            if not names:
+                raise ValueError("빠짐없이 판단할 묶음이 하나 이상 필요하다. run_code로 영상 전체에서 조건에 맞는 장면을 "
+                                 "빠짐없이 뽑아 묶음을 만든다.")
+            if bad := [n for n in names if n not in sets]:
+                raise ValueError(f"없는 묶음: {bad} (있는 것: {sorted(sets)})")
+            if bad := {n: partial[n] for n in names if n in partial}:
+                raise ValueError(f"일부만 담은 묶음은 '다 봤다'의 기준이 될 수 없다: {bad}. run_code로 영상 전체에서 "
+                                 "조건(사람이 있는 순간, 손이 어떤 위치에 닿은 순간 등)에 맞는 장면을 빠짐없이 뽑는다.")
             scope = {"videos": list(vids), "start_ms": args.get("start_ms"), "end_ms": args.get("end_ms"),
                      "scan": args.get("scan", "tracks"), "step_ms": float(args.get("step_ms") or 500),
-                     "sets": list(args.get("sets") or []), "criteria": args.get("criteria", ""),
+                     "sets": names, "criteria": args.get("criteria", ""),
                      "gap_samples": max(0, int(args.get("gap_samples") if args.get("gap_samples") is not None
                                               else GAP_DEFAULT))}
             out["scope"] = scope
@@ -398,6 +418,10 @@ class Loop:
             res["errors"] = errors
         if unknown:
             res["unknown_ids"] = unknown
+        unsure = sum(r["answer"] == "unsure" for r in rows)
+        if res["judged"] >= 5 and unsure * 2 > res["judged"]:
+            res["note"] = (f"모름이 {res['judged']}개 중 {unsure}개다. 같은 방법으로 더 보지 말고 step_ms를 줄이거나, "
+                           "crop으로 크게 보거나, 질문을 바꾼다. 그럴듯한 모름 장면은 show로 사람에게 보여 준다.")
         if jr.budget_hit:
             res["stopped"] = f"비용 한도에 걸려 {len(jr.skipped)}장면은 보내지 않았다. 사람에게 더 쓸지 묻는다."
             out["pending"] = {"kind": "budget"}
@@ -420,6 +444,8 @@ class Loop:
             name = args.get("name") or f"code{len(s.get('sets', {})) + len(out['sets']) + 1}"
             out["scenes"] |= {sc.id: sc.to_dict() for sc in scenes}
             out["sets"] |= {name: list(dict.fromkeys(sc.id for sc in scenes))}
+            if len(r["scenes"]) > MAX_CODE_SCENES:
+                out["partial"] |= {name: f"run_code: {len(r['scenes'])}개 중 {MAX_CODE_SCENES}개만 받았다(조건을 좁힌다)"}
             res["result"] = {k: v for k, v in r.items() if k != "scenes"}
             res["set"] = {"name": name, "count": len(scenes), "top": scene_rows(scenes)}
             if bad:

@@ -27,7 +27,7 @@ NMS_MS = 4000.0  # 같은 영상·같은 종류에서 이보다 가까운 표본
 MIX_TAKE = 5  # mix: 종류마다 번갈아 꺼낼 장수
 MAX_JUDGE = 40  # judge 한 번에 볼 장면 수
 MAX_SHOTS = 12  # judge 장면 하나의 칸 수
-MAX_CODE_SCENES = 300  # run_code 결과에서 받는 장면 수
+MAX_CODE_SCENES = 3000  # run_code 결과에서 받는 장면 수(끝까지 확인의 묶음은 잘리면 안 된다)
 
 
 def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
@@ -88,13 +88,16 @@ TOOLS = [
          "step_ms": {"type": "number", "description": "간격 ms(200~2000). 손 동작은 짧게"}},
         ["videos", "start_ms", "end_ms", "step_ms"]),
     _fn("set_scope", "끝까지 확인(all)에서 '다 봤다'의 기준을 정한다: 볼 영상과 시간 구간, 훑기 방식, 빠짐없이 판단할 "
-        "장면 묶음, 빈 구간 표본 수. 이 기준을 다 채우기 전에는 finish(candidates/not_found)가 거절된다.",
+        "장면 묶음, 빈 구간 표본 수. 이 기준을 다 채우기 전에는 finish(candidates/not_found)가 거절된다. "
+        "묶음은 run_code로 영상 전체에서 조건에 맞는 장면을 빠짐없이 뽑은 것이어야 한다(rank 묶음은 유사도 상위 "
+        "일부라 안 된다).",
         {"videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
          "start_ms": {"type": ["number", "null"]}, "end_ms": {"type": ["number", "null"]},
          "scan": {"type": "string", "enum": ["pose", "tracks"],
                   "description": "pose: scan_pose로 훑어야 함, tracks: 준비 단계 YOLO 훑기로 충분"},
          "step_ms": {"type": "number", "description": "pose일 때 필요한 훑기 간격"},
-         "sets": {"type": "array", "items": {"type": "string"}, "description": "모든 장면을 판단해야 할 묶음"},
+         "sets": {"type": "array", "items": {"type": "string"},
+                  "description": "모든 장면을 판단해야 할 묶음(run_code가 빠짐없이 뽑은 것, 하나 이상)"},
          "gap_samples": {"type": "integer", "description": "빈 구간 표본 수(기본 20)"},
          "criteria": {"type": "string", "description": "사람이 읽을 기준 설명"}},
         ["videos", "start_ms", "end_ms", "scan", "step_ms", "sets", "gap_samples", "criteria"]),

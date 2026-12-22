@@ -27,7 +27,9 @@ ANSWERS = ("yes", "no", "unsure")
 SYSTEM = """너는 CCTV 사진을 보고 질문에 답하는 판단자다.
 - 사진 한 장에 여러 칸이 있고, 칸 위에 그 순간의 시각이 적혀 있다. 칸은 시간 순서다.
 - 빨간 테두리가 있으면 그 안이 볼 대상이다. 잘라 확대한 사진이면 가운데가 대상이다.
-- 사진에서 보이는 것만으로 답한다. 확실하지 않으면 unsure로 답한다.
+- 사진에서 보이는 것만으로 답한다. 질문의 행동이나 대상이 보이면 yes, 보이는 칸들로 그것이 아니라고 판단할 수
+  있으면 no다. unsure는 판단에 꼭 필요한 부분(손, 물건 등)이 가려지거나 칸 사이에 빠져 정말 알 수 없을 때만
+  쓰고, reason에 무엇이 가려졌거나 빠졌는지 적는다.
 - reason은 무엇을 보고 그렇게 판단했는지 한국어 한두 문장으로 쓴다.
 - at_ms는 가장 잘 보이는 칸의 시각(영상 안 ms)을 알면 적고, 모르면 null이다."""
 
@@ -85,7 +87,8 @@ class Answers:
 
     @staticmethod
     def key(model: str, question: str, photos: list[Photo]) -> str:
-        return hashlib.sha1(json.dumps([model, question, [p.path for p in photos]]).encode()).hexdigest()
+        # 판단자 지시문을 고치면 예전 답을 다시 쓰지 않는다
+        return hashlib.sha1(json.dumps([model, SYSTEM, question, [p.path for p in photos]]).encode()).hexdigest()
 
     def get(self, key: str) -> dict | None:
         with self._lock:
