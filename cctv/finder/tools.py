@@ -70,6 +70,10 @@ TOOLS = [
         "네트워크와 API 키는 없고, 이 검색의 영상과 전처리 결과만 읽을 수 있다(/data/manifest.json에 경로). "
         "쓸 수 있는 곳은 /work, /tmp뿐이다. numpy, opencv(cv2), torch, ultralytics, transformers와 "
         "cctv 패키지(/app/cctv)를 쓸 수 있고, 가중치는 /app/weights(yolo26l.pt, yolo26l-pose.pt 등)에 있다. "
+        "자세(scan_pose 결과)는 cctv.finder.pose_features로 계산한다: people(파일 → 샘플별 사람), "
+        "link(사람별 시간 줄로 잇기), spans(조건이 참인 순간을 구간으로), to_scenes(scenes 형식으로). "
+        "조건 함수: wrist_to_hip(손목~엉덩이 거리/몸통, 주머니), hand_in(손목이 상자 안), "
+        "wrist_below_knee(바닥에 내려놓기·집기), falls(넘어짐). "
         "결과는 /work/result.json에 open(..., 'w')로 JSON을 쓴다(256KB까지). 그 안에 scenes "
         "([{video, start_ms, end_ms, box|null, track|null, note}])가 있으면 name 묶음으로 만든다. "
         "표준 출력은 끝 8000자만 돌아온다. 사진을 LLM에 보낼 수 없다(사진은 look·judge로).",
@@ -82,7 +86,7 @@ TOOLS = [
         ["purpose", "code", "videos", "timeout_s", "gpu", "name"]),
     _fn("scan_pose", "고른 영상·구간에서 일정 간격으로 YOLO 자세 모델(사람 상자 + 관절 17개)을 돌려 저장한다. "
         "돈은 들지 않고 GPU 시간이 든다(1시간 영상 0.5초 간격에 약 5분). 이미 훑은 구간은 다시 하지 않고, "
-        "다음 검색에서도 다시 쓴다. 결과는 run_code에서 manifest의 pose 경로로 읽는다. 30분을 넘을 것 같으면 먼저 묻는다.",
+        "다음 검색에서도 다시 쓴다. 결과는 run_code에서 manifest의 pose 경로로 읽고 cctv.finder.pose_features로 계산한다. 30분을 넘을 것 같으면 먼저 묻는다.",
         {"videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
          "start_ms": {"type": ["number", "null"]}, "end_ms": {"type": ["number", "null"]},
          "step_ms": {"type": "number", "description": "간격 ms(200~2000). 손 동작은 짧게"}},
