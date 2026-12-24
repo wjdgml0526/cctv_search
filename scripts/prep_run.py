@@ -14,16 +14,21 @@
   영상들을 카메라별로 묶어 처리한다. --grid 12x8, --out 다른폴더 로 칸 수를 바꿔 비교할 수 있다.
   --model gpt-6.1-terra 처럼 주면 OpenAI API를 쓴다(uv run --env-file .env ...).
 이미 캐시가 있으면 건너뛴다(--force로 다시 만든다).
+GPU 단계(sweep, track, clip)는 영상마다 GPU 잠금(cctv/finder/gpu.py)을 잡고 돈다. 새 검색의 판단 서버
+(Qwen3.6, VRAM 약 18GB)와 같이 돌면 메모리가 모자라서다.
 """
 
 import argparse
 import json
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
+from cctv.finder.gpu import gpu_lock
 from cctv.video import camera_key, video_key
 
 STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones")
+GPU_STAGES = ("sweep", "track", "clip")
 
 
 def run_motion(video: Path, force: bool) -> str:
@@ -191,7 +196,8 @@ def main() -> None:
     }[args.stage]
     for v in videos:
         t0 = time.perf_counter()
-        msg = run(v, args.force)
+        with gpu_lock() if args.stage in GPU_STAGES else nullcontext():
+            msg = run(v, args.force)
         print(f"[{args.stage}] {video_key(v)}: {msg} ({time.perf_counter() - t0:.0f}초)", flush=True)
 
 
