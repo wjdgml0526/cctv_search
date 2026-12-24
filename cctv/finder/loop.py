@@ -22,6 +22,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime
+from itertools import pairwise
 from operator import add
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
@@ -51,7 +52,14 @@ from cctv.finder.gpu import gpu_lock
 from cctv.finder.judge import Judge
 from cctv.finder.photos import Scene
 from cctv.finder.sandbox import ASK_OVER_S, Sandbox
-from cctv.finder.tools import MAX_CODE_SCENES, MAX_JUDGE, TOOLS, Workspace, scene_rows
+from cctv.finder.tools import (
+    MAX_CODE_SCENES,
+    MAX_JUDGE,
+    MAX_SHOTS,
+    TOOLS,
+    Workspace,
+    scene_rows,
+)
 
 MODEL = "gpt-6.1-terra"
 MAX_STEPS = 40
@@ -77,6 +85,9 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
   진열장)를 화면 좌표로 확인하고, 준비된 자세(overview의 ready에 pose, 전처리가 0.5초 간격으로 훑어 둔 것)를
   쓴다. 자세가 없거나 덜 훑은 영상, 더 촘촘해야 하는 구간만 scan_pose로 훑는다. 그다음 run_code에서 pose_features(hand_in, wrist_to_hip 등)로
   손목이 그 위치에 닿은 순간이나 사람 수 같은 조건으로 장면을 좁힌 뒤 judge한다. 구역 이름에 찾는 물건이 없으면 look으로 위치부터 본다.
+  자세로 장면을 만들 때는 link로 사람별 줄을 잇고 spans(pad_ms 1000~2000)로 조건이 참인 순간 앞뒤만 장면으로 하고,
+  그 사람의 상자(spans의 box)를 장면 box로 넣는다(to_scenes). 고정 길이 칸(예: 20초마다)으로 자르지 않는다.
+  손동작은 1초 안팎이라 judge의 step_ms를 500 이하로 본다. 장면이 길면 칸 간격이 벌어져 동작이 칸 사이에 빠진다.
 - judge 질문은 무엇이 보이면 yes인지 구체적으로 쓴다. '불분명하면 unsure' 같은 말은 넣지 않는다(판단자가 이미
   안다). 모름이 많으면 같은 방법으로 더 보지 말고 step_ms를 줄이거나 crop으로 크게 보거나 질문을 바꾸고,
   그럴듯한 모름 장면은 show로 사람에게 보여 준다.
@@ -95,6 +106,15 @@ JUDGE_TERRA
   결과는 '없었다'가 아니라 '이 범위에서 이 방법으로는 찾지 못했다'로 쓴다.
 - 사람이 확인하기 전에는 찾았다고 단정하지 않는다. finish의 summary에는 본 범위와 보지 않은 것을 함께 적는다.
 - 사용자에게 보이는 글은 한국어로 쓴다."""
+
+
+WIDE_GAP_MS = 1000.0  # judge 칸 간격이 이보다 넓으면 짧은 동작이 빠질 수 있다고 알린다
+
+
+def _max_gap(ps: list) -> float:
+    """장면 사진들의 칸 시각 사이 가장 넓은 간격(ms)."""
+    ms = sorted(sh.ms for p in ps for sh in p.shots)
+    return max((b - a for a, b in pairwise(ms)), default=0.0)
 
 
 def _merge(a: dict, b: dict) -> dict:
@@ -455,6 +475,11 @@ class Loop:
         if res["judged"] >= 5 and unsure * 2 > res["judged"]:
             res["note"] = (f"모름이 {res['judged']}개 중 {unsure}개다. 같은 방법으로 더 보지 말고 step_ms를 줄이거나, "
                            "crop으로 크게 보거나, 질문을 바꾼다. 그럴듯한 모름 장면은 show로 사람에게 보여 준다.")
+        wide = [sc.id for sc, ps in items if _max_gap(ps) > WIDE_GAP_MS]
+        if wide:
+            res["gap_warning"] = (f"{len(wide)}장면은 칸 간격이 {WIDE_GAP_MS / 1000:.0f}초를 넘었다(장면이 길어 칸 수 "
+                                  f"{MAX_SHOTS}개로 줄였거나 step_ms가 크다). 짧은 동작은 칸 사이에 빠졌을 수 있다. "
+                                  "손동작이면 장면을 동작 앞뒤 몇 초로 쪼개거나 step_ms를 줄여 다시 본다.")
         if jr.budget_hit:
             res["stopped"] = f"비용 한도에 걸려 {len(jr.skipped)}장면은 보내지 않았다. 사람에게 더 쓸지 묻는다."
             out["pending"] = {"kind": "budget"}

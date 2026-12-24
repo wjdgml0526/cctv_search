@@ -599,3 +599,24 @@ def test_terra_judge_prompt_and_no_sample_off(tmp_path, led, ws):  # noqa: F811
     run(loop, "x")
     v = run(loop, "x", reply={"more": False})
     assert v["status"] == "done" and "no_sample" not in v["result"] and v["shown"] == {}
+
+
+def test_max_gap_of_photo_shots():
+    from cctv.finder.loop import _max_gap
+    from cctv.finder.photos import Photo, Shot
+
+    ps = [Photo(f"p{i}.jpg", "v", "s", (Shot(ms, None),), (1, 1), (1, 1)) for i, ms in enumerate([0, 500, 2500, 3000])]
+    assert _max_gap(ps) == 2000
+    assert _max_gap(ps[:1]) == 0
+
+
+def test_judge_warns_when_shots_are_far_apart(tmp_path, led, ws):  # noqa: F811
+    judge, _ = judge_of(tmp_path, led)
+    wide = ("judge", {"question": "상자를 드나?", "set": "people", "scene_ids": None, "limit": 1, "mode": "crop",
+                      "step_ms": 2000})
+    chat = FakeChat([ai(RANK), ai(wide), ai(JUDGE(1, q="다른 질문")), ai(text="끝")])
+    run(make(chat, led, ws, tmp_path, judge=judge), "상자 든 사람")
+    first = json.loads(next(m for m in reversed(chat.seen[2]) if isinstance(m, ToolMessage)).content.split("\n")[0])
+    second = json.loads(next(m for m in reversed(chat.seen[3]) if isinstance(m, ToolMessage)).content.split("\n")[0])
+    assert "gap_warning" in first and "1장면" in first["gap_warning"]
+    assert "gap_warning" not in second
