@@ -9,8 +9,8 @@
   <tr><th>검색</th><th>한도</th><th>쓴 돈</th><th>호출</th><th>실패</th><th>보낸 사진</th><th>GPU 초</th></tr>
   {% for r in rows %}
   <tr>
-    <td>{% if r.search_id.startswith("web-") %}<a href="/searches/{{ r.search_id[4:] }}">{{ r.search_id }}</a>{% else %}{{ r.search_id }}{% endif %}
-      {% if r.prompt %}<span class="hint">{{ r.prompt }}</span>{% endif %}</td>
+    <td>{% if r.search_id.startswith("web-") and r.prompt %}<a href="/searches/{{ r.search_id[4:] }}">{{ r.search_id }}</a>{% else %}{{ r.search_id }}{% endif %}
+      {% if r.prompt %}<span class="hint">{{ r.prompt }}</span>{% elif r.search_id.startswith("web-") %}<span class="hint">지운 검색</span>{% endif %}</td>
     <td>{{ krw(r.limit) if r.limit is not none else "—" }}</td>
     <td>{{ krw(r.spent) }}</td>
     <td>{{ r.calls }}</td>

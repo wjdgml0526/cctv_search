@@ -7,12 +7,12 @@
   <img class="qzone" src="/zones/{{ card.camera }}/overlay.jpg" alt="{{ card.camera }} 구역">
   {% endif %}
   {% if card.photos %}
-  <div class="photos">{% for ph in card.photos %}{% include "_photo.html" %}{% endfor %}</div>
+  <div class="photos" data-photos="hits">{% for ph in card.photos %}{% include "_photo.html" %}{% endfor %}</div>
   {% endif %}
   {% for scene in card.scenes %}
   <div class="scene">
     <span class="hint">장면 {{ loop.index }}</span>
-    <div class="photos">{% for ph in scene %}{% include "_photo.html" %}{% endfor %}</div>
+    <div class="photos" data-photos="scene-{{ loop.index }}">{% for ph in scene %}{% include "_photo.html" %}{% endfor %}</div>
   </div>
   {% endfor %}
 

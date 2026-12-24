@@ -254,6 +254,8 @@ def test_mode_switch_and_confirm_routes(client, con):
     idx = db.scene_index(con, sid)["a"]
     r = client.post(f"/searches/{sid}/photos/{idx}/confirm", follow_redirects=False)
     assert r.status_code == 303 and db.confirmed_scenes(con, sid) == ["a"]
+    info = client.get(f"/searches/{sid}/photos/{idx}/info").text  # 크게 보기 창
+    assert "확인함" in info and "이 장면이 맞아요" not in info
     assert client.post(f"/searches/{sid}/photos/99/confirm").status_code == 400
     assert "확인함" in client.get(f"/searches/{sid}").text
 
@@ -307,5 +309,6 @@ def test_admin_costs_reads_ledger(client, con, tmp_path, monkeypatch):
     c.close()
     page = client.get("/admin/costs").text
     assert "web-1" in page and "2,000.0" in page and "13.3" in page and "33" in page and "준비 비용" in page
+    assert "지운 검색" in page and 'href="/searches/1"' not in page  # 장부에는 있지만 기록을 지운 검색
     rows, prep = admin.cost_rows(path)
     assert (rows[0]["calls"], rows[0]["failed"], rows[0]["photos"]) == (2, 1, 2) and prep["spent"] == 500

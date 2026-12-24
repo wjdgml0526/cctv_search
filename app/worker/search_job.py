@@ -9,6 +9,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +50,31 @@ def start(search: dict) -> subprocess.Popen:
         )
     finally:
         log.close()  # 자식이 이미 복사해 갖고 있다
+
+
+def files_of(search: dict) -> list[Path]:
+    """검색하면서 그 검색에만 쓰려고 만든 파일과 폴더. 원본 영상과 cache/(전처리 결과, 다른 검색도 쓰는 사진)는 넣지 않는다.
+    DB에 적힌 경로가 검색 폴더 밖이면 넣지 않는다."""
+    from app.worker import clips, finder_job
+
+    sid = search["id"]
+    out = [ask_dir(search), *clips.OUT_DIR.glob(f"{sid}-*.mp4")]
+    d = finder_job.folder(search)
+    if d.name == f"web-{sid}" and d.resolve().parent == finder_job.OUT_DIR.resolve():
+        out.append(d)
+    state = search.get("state_path") or ""
+    if state.endswith(".state.json") and Path(state).resolve().parent == OUT_DIR.resolve():
+        base = Path(state).name.removesuffix("state.json")  # 끝의 점까지. 이름이 비슷한 다른 검색을 피한다
+        out += [p for p in OUT_DIR.iterdir() if p.name.startswith(base)] if OUT_DIR.is_dir() else []
+    return [p for p in out if p.exists()]
+
+
+def remove_files(search: dict) -> None:
+    for p in files_of(search):
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink(missing_ok=True)
 
 
 def _tail(path: str, n: int = 20) -> str:

@@ -18,7 +18,7 @@
 {% if s.coverage %}{% set cov = s.coverage %}{% include "_coverage.html" %}{% endif %}
 {% endif %}
 
-<section class="rsection">
+<section class="rsection" data-photos="confirmed">
   <h2>사람이 확인한 장면</h2>
   {% if confirmed %}
   {% for ph in confirmed %}{% include "_result_item.html" %}{% endfor %}
@@ -27,7 +27,7 @@
   {% endif %}
 </section>
 
-<section class="rsection">
+<section class="rsection" data-photos="tracks">
   {% if s.engine == "finder" %}
   <h2>판단한 장면 <span class="hint">{{ tracks | length }}개 · 예, 모름, 아니오 순</span></h2>
   {% else %}
@@ -44,4 +44,5 @@
   판단 모델: {{ s.model or "—" }} · 시각은 영상 안 위치로 계산한 값이라 녹화기 화면의 시각과 몇 초 다를 수 있습니다.
   시각 앞에 +가 붙은 것은 녹화 시작 시각을 몰라 영상 처음부터 지난 시간으로 적은 것입니다.
 </footer>
+<script src="{{ url_for('static', path='viewer.js') }}" defer></script>
 {% endblock %}

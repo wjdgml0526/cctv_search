@@ -173,7 +173,7 @@ def create_search(
 
 def _search_or_404(con, search_id: int) -> dict:
     s = db.get_search(con, search_id)
-    if s is None:
+    if s is None or s["deleting"]:
         raise HTTPException(404, "없는 검색입니다")
     return s
 
@@ -275,6 +275,29 @@ def resume(search_id: int, back: str = "/searches"):
         _search_or_404(con, search_id)
         db.resume_search(con, search_id)  # 이미 다시 줄 섰으면 아무것도 안 한다
     return RedirectResponse(back if back.startswith("/searches") else "/searches", status_code=303)
+
+
+@router.post("/searches/{search_id}/delete")
+def delete_search(request: Request, search_id: int):
+    """지우기를 줄 세운다. 작업자가 검색하면서 생긴 파일과 기록을 지운다."""
+    with db.opened() as con:
+        _search_or_404(con, search_id)
+        if why := db.request_delete_search(con, search_id):
+            return templates.TemplateResponse(request, "searches.html", _list_context(con) | {"error": why}, status_code=400)
+    return RedirectResponse("/searches", status_code=303)
+
+
+@router.get("/searches/{search_id}/photos/{idx}/info", response_class=HTMLResponse)
+def photo_info(request: Request, search_id: int, idx: int):
+    """크게 보기 창(static/viewer.js)의 정보 칸."""
+    with db.opened() as con:
+        s = _search_or_404(con, search_id)
+        ph = db.photos_by_idx(con, search_id, [idx]).get(idx)
+        if ph is None:
+            raise HTTPException(404, "없는 사진입니다")
+        ph = _with_folder([ph], {v["key"]: v for v in db.list_videos(con)})[0]
+        ph["confirmed"] = any(c["idx"] == idx for c in db.confirmed_photos(con, search_id))
+    return templates.TemplateResponse(request, "_viewer.html", {"s": s, "ph": ph})
 
 
 @router.get("/searches/{search_id}/photos/{idx}")

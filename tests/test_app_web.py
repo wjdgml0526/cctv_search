@@ -296,3 +296,35 @@ def test_result_page_csv_zip_and_clip(client, tmp_path):
     assert "<video" in r and "hx-trigger" not in r
     assert client.get(f"/searches/{sid}/clips/1/video.mp4").content == b"mp4"
     assert "없는 사진입니다" in client.post(f"/searches/{sid}/clips/9").text
+
+
+def test_delete_search_from_list(client, tmp_path):
+    sid = _search_with_photos(tmp_path)
+    page = client.get("/searches").text
+    assert f"/searches/{sid}/delete" not in page and "disabled" in page  # 도는 동안은 못 누른다
+    r = client.post(f"/searches/{sid}/delete")
+    assert r.status_code == 400 and "끝난 뒤 지워 주세요" in r.text
+    with db.opened() as con:
+        db.update_search(con, sid, status="done")
+    page = client.get("/searches").text
+    assert f"/searches/{sid}/delete" in page and "원본 영상과 전처리 결과는 남습니다" in page
+    r = client.post(f"/searches/{sid}/delete", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/searches"
+    assert "고양이" not in client.get("/searches").text
+    assert client.get(f"/searches/{sid}").status_code == 404
+    assert client.post("/searches/999/delete").status_code == 404
+
+
+def test_photo_info_for_viewer(client, tmp_path):
+    sid = _search_with_photos(tmp_path)
+    with db.opened() as con:
+        con.execute("UPDATE search_photos SET video = '000000', answers = '[{\"name\": \"대상\", \"answer\": \"yes\"}]'")
+    page = client.get(f"/searches/{sid}").text
+    assert 'data-photos="judged"' in page and "viewer.js" in page and "_blank" not in page
+    r = client.get(f"/searches/{sid}/photos/1/info").text
+    for text in ("0.90", "이유 1", "00:00:01", "000000", "대상 yes", "영상 보기"):
+        assert text in r
+    assert "이 장면이 맞아요" not in r and "확인함" not in r  # 예전 검색은 질문 카드로 확인한다
+    assert client.get(f"/searches/{sid}/photos/9/info").status_code == 404
+    page = client.get(f"/searches/{sid}/result").text
+    assert 'data-photos="confirmed"' in page and 'data-photos="tracks"' in page and "viewer.js" in page

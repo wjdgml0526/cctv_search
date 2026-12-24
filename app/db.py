@@ -16,6 +16,7 @@ SQL은 두 DB가 다 받는 문법으로 쓰고 DB를 다루는 코드는 여기
 - zone_jobs: 구역 다시 만들기 하나 = 한 줄. 웹이 넣고 작업자가 한 번에 하나씩 돌린다.
 - searches: 검색 하나 = 한 줄. 웹이 queued로 넣고, 작업자가 running으로 바꿔 가져간다.
   도는 동안 작업자가 상태 파일을 읽어 본 장수·기준 이상 장수·토큰·답을 기다리는 질문을 적는다.
+  deleting=1이면 웹에서 지우기를 눌렀다. 작업자가 검색하며 생긴 파일을 지우고 줄을 뺀다.
 - questions: 검색이 사람에게 묻는 질문 하나 = 한 줄. 작업자가 질문 파일을 옮겨 오고, 웹이 답을 적으면
   작업자가 답 파일을 써서 검색이 이어 간다. 명령(scripts.answer)으로 답한 것도 작업자가 옮겨 온다.
 - search_photos: 검색이 판단한 사진 하나 = 한 줄. 작업자가 상태 파일에서 옮겨 온다. 진행 화면의 결과 목록이다.
@@ -198,6 +199,7 @@ ADDED_COLUMNS = [
     ("searches", "summary", "TEXT"),  # 새 검색 결과 요약
     ("searches", "coverage", "TEXT"),  # 새 검색 본 범위(JSON)
     ("searches", "finder_dir", "TEXT"),  # 새 검색 폴더(outputs/finder/web-<번호>)
+    ("searches", "deleting", "INTEGER NOT NULL DEFAULT 0"),  # 지우기를 눌렀다
     ("search_photos", "shown", "INTEGER NOT NULL DEFAULT 0"),  # 검색이 사람에게 보여 준 후보
     ("search_photos", "confirmed", "INTEGER NOT NULL DEFAULT 0"),  # 사람이 "이 장면이 맞다"고 했다(새 검색)
     ("questions", "answer_text", "TEXT"),  # 글로 받은 답(새 검색의 질문)
@@ -313,7 +315,7 @@ def request_delete(con: sqlite3.Connection, key: str) -> str | None:
             return f"{key} 영상이 없습니다."
         if v["deleting"]:
             return None
-        for r in con.execute("SELECT id, videos FROM searches WHERE status IN ('queued', 'running')"):
+        for r in con.execute("SELECT id, videos FROM searches WHERE status IN ('queued', 'running') AND deleting = 0"):
             if key in json.loads(r["videos"]):
                 return f"이 영상으로 도는 검색(#{r['id']})이 있어 지금은 지울 수 없습니다. 검색이 끝난 뒤 다시 눌러 주세요."
         if con.execute("SELECT 1 FROM prep_jobs WHERE video_key = ? AND status = 'running'", (key,)).fetchone():
@@ -633,7 +635,7 @@ def claim_search(con: sqlite3.Connection) -> dict | None:
     """
     row = con.execute(
         """UPDATE searches SET status = 'running', started_at = ?
-           WHERE id = (SELECT id FROM searches WHERE status = 'queued' ORDER BY id LIMIT 1)
+           WHERE id = (SELECT id FROM searches WHERE status = 'queued' AND deleting = 0 ORDER BY id LIMIT 1)
            RETURNING *""",
         (now(),),
     ).fetchone()
@@ -650,9 +652,9 @@ def update_search(con: sqlite3.Connection, search_id: int, **fields) -> None:
 
 
 def list_searches(con: sqlite3.Connection) -> list[dict]:
-    """검색 목록 순서: 답 필요 → 실행 중·대기 중 → 나머지는 최근 것부터."""
+    """검색 목록 순서: 답 필요 → 실행 중·대기 중 → 나머지는 최근 것부터. 지우는 중인 검색은 뺀다."""
     rows = con.execute(
-        """SELECT * FROM searches ORDER BY
+        """SELECT * FROM searches WHERE deleting = 0 ORDER BY
                CASE WHEN status = 'running' AND asking IS NOT NULL THEN 0
                     WHEN status IN ('running', 'queued') THEN 1 ELSE 2 END,
                id DESC"""
@@ -664,9 +666,38 @@ def resume_search(con: sqlite3.Connection, search_id: int) -> bool:
     """오류로 멈춘 검색을 다시 줄 세운다. 상태 파일이 있으면 작업자가 멈춘 곳부터 이어 간다."""
     return con.execute(
         """UPDATE searches SET status = 'queued', error = NULL, result = NULL, finished_at = NULL, asking = NULL
-           WHERE id = ? AND status = 'error'""",
+           WHERE id = ? AND status = 'error' AND deleting = 0""",
         (search_id,),
     ).rowcount == 1
+
+
+def request_delete_search(con: sqlite3.Connection, search_id: int) -> str | None:
+    """검색 지우기를 줄 세운다. 도는 중(답을 기다리는 중 포함)이면 그 이유를 돌려준다."""
+    with transaction(con):
+        s = con.execute("SELECT status FROM searches WHERE id = ?", (search_id,)).fetchone()
+        if s is None:
+            return "없는 검색입니다."
+        if s["status"] == "running":
+            return "실행 중이거나 답을 기다리는 검색은 지울 수 없습니다. 끝난 뒤 지워 주세요."
+        con.execute("DELETE FROM clips WHERE search_id = ? AND status = 'queued'", (search_id,))
+        con.execute("UPDATE searches SET deleting = 1 WHERE id = ?", (search_id,))
+    return None
+
+
+def searches_to_delete(con: sqlite3.Connection) -> list[dict]:
+    """영상을 자르는 중인 검색은 다 자른 뒤에 지운다(ffmpeg가 파일을 쓰고 있다)."""
+    return [_search(r) for r in con.execute(
+        """SELECT * FROM searches WHERE deleting = 1 AND NOT EXISTS (
+               SELECT 1 FROM clips WHERE clips.search_id = searches.id AND clips.status = 'running') ORDER BY id"""
+    )]
+
+
+def forget_search(con: sqlite3.Connection, search_id: int) -> None:
+    """파일을 지운 검색의 기록을 뺀다. 비용 장부(data/cost.sqlite)는 그대로 둔다."""
+    with transaction(con):
+        for table in ("clips", "search_photos", "questions"):
+            con.execute(f"DELETE FROM {table} WHERE search_id = ?", (search_id,))
+        con.execute("DELETE FROM searches WHERE id = ?", (search_id,))
 
 
 # --- questions ---
@@ -876,12 +907,13 @@ def requeue_running_clips(con: sqlite3.Connection) -> int:
 
 
 def has_pending(con: sqlite3.Connection) -> bool:
-    """도는 중이거나 앞으로 돌 검색·전처리·구역 다시 만들기·영상 지우기가 있으면 True(작업자가 재부팅을 막는 기준).
+    """도는 중이거나 앞으로 돌 검색·전처리·구역 다시 만들기·영상 지우기·검색 지우기가 있으면 True(작업자가 재부팅을 막는 기준).
     앞 단계가 오류로 멈춘 영상의 queued 단계는 저절로 돌지 않으므로 세지 않는다."""
     return bool(
         con.execute("SELECT 1 FROM searches WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute("SELECT 1 FROM zone_jobs WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute("SELECT 1 FROM videos WHERE deleting = 1 LIMIT 1").fetchone()
+        or con.execute("SELECT 1 FROM searches WHERE deleting = 1 LIMIT 1").fetchone()
         or con.execute("SELECT 1 FROM clips WHERE status IN ('queued', 'running') LIMIT 1").fetchone()
         or con.execute(
             """SELECT 1 FROM prep_jobs j WHERE j.status = 'running' OR (j.status = 'queued' AND NOT EXISTS (

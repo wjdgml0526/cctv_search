@@ -14,6 +14,7 @@
   그래서 작업자는 한 번에 하나만 띄운다(둘이면 같은 검색을 둘 다 이어 간다).
 - 구역 줄: 영상 관리에서 누른 구역 다시 만들기를 한 번에 하나씩 돌린다(terra 호출, GPU 안 씀).
 - 지우기: 영상 관리에서 지우기를 누른 영상의 파일을 지우고 표에서 뺀다.
+- 검색 지우기: 검색 목록에서 지우기를 누른 검색이 만든 파일을 지우고 기록을 뺀다(원본 영상과 cache/는 남긴다).
 - 영상 자르기: 결과 화면에서 "영상 보기"를 누른 장면을 한 번에 하나씩 자른다(ffmpeg, 몇 초).
 - 새 검색(engine=finder)은 finder_job.py가 맡는다. 사람에게 물을 때는 프로세스가 끝나 있고(procs에 None),
   답이 오면 그 답으로 다시 띄운다. 기다리는 검색은 MAX_SEARCHES에 세지 않는다.
@@ -75,6 +76,18 @@ def delete_videos(con) -> None:
             continue
         db.forget_video(con, v["key"], removed)
         print(f"[지우기] {v['key']}{' (원본 포함)' if removed else ''}", flush=True)
+
+
+def delete_searches(con) -> None:
+    """지우기를 누른 검색. 파일을 먼저 지우고 기록을 뺀다(실패하면 다음에 다시 한다)."""
+    for s in db.searches_to_delete(con):
+        try:
+            search_job.remove_files(s)
+        except OSError as e:
+            print(f"[검색 지우기] {s['id']} 실패, 다음에 다시 함: {e}", flush=True)
+            continue
+        db.forget_search(con, s["id"])
+        print(f"[검색 지우기] {s['id']}", flush=True)
 
 
 def launch(con, search: dict):
@@ -314,6 +327,7 @@ def main() -> None:
     db.requeue_running_zone_jobs(con)
     db.requeue_running_clips(con)
     delete_videos(con)
+    delete_searches(con)
     sync(con)
     scanned = time.monotonic()
     searches = {s["id"]: (s, launch(con, s)) for s in db.running_searches(con)}
@@ -325,6 +339,7 @@ def main() -> None:
     try:
         while True:
             delete_videos(con)
+            delete_searches(con)
             register_uploads(con)
             check_searches(con, searches)
             check_prep(con, prep)

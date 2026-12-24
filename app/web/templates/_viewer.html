@@ -1,0 +1,23 @@
+{# 크게 보기 창(static/viewer.js)의 정보 칸: 장면 하나 #}
+<div class="rline">
+  {% if s.engine == "finder" %}
+  <span class="score">{{ ph.answers[0].answer if ph.answers else "판단 전" }}</span>
+  {% else %}
+  <span class="score">{% if ph.p is none %}판단 실패{% else %}{{ "%.2f" | format(ph.p) }}{% endif %}</span>
+  {% endif %}
+  {% if ph.confirmed %}<span class="badge badge-ok">확인함</span>{% elif ph.shown %}<span class="badge">보여 준 후보</span>{% endif %}
+  {% if ph.dense %}<span class="badge">다시 봄</span>{% endif %}
+</div>
+{% if ph.answers and s.engine != "finder" %}
+<div class="rans">{% for a in ph.answers %}<span class="ans ans-{{ a.answer }}">{{ a.name }} {{ a.answer }}</span>{% endfor %}</div>
+{% endif %}
+<dl>
+  <dt>시각</dt><dd>{{ ph.label or "시각 모름" }}</dd>
+  <dt>영상</dt><dd>{{ ph.video or "모름" }}{% if ph.folder and ph.folder != ph.video %}<br><span class="hint">{{ ph.folder }}</span>{% endif %}</dd>
+  {% if ph.reason %}<dt>이유</dt><dd>{{ ph.reason }}</dd>{% endif %}
+</dl>
+{% if s.engine == "finder" and not ph.confirmed %}
+<form method="post" action="/searches/{{ s.id }}/photos/{{ ph.idx }}/confirm"><button type="submit" class="small">이 장면이 맞아요</button></form>
+{% endif %}
+{% set clip = None %}{% set idx = ph.idx %}{% set sid = s.id %}{% set error = None %}
+{% include "_clip.html" %}

@@ -1,5 +1,5 @@
 <figure class="photo {% if s.engine == "finder" %}{% if ph.confirmed or ph.p == 1 %}photo-hit{% endif %}{% elif ph.p is not none and ph.p >= s.threshold %}photo-hit{% endif %}">
-  <a href="/searches/{{ s.id }}/photos/{{ ph.idx }}" target="_blank"><img src="/searches/{{ s.id }}/photos/{{ ph.idx }}" loading="lazy" alt=""></a>
+  <a class="zoom" href="/searches/{{ s.id }}/photos/{{ ph.idx }}"><img src="/searches/{{ s.id }}/photos/{{ ph.idx }}" loading="lazy" alt=""></a>
   <figcaption>
     {% if s.engine == "finder" %}
     <span class="score">{{ ph.answers[0].answer if ph.answers else "판단 전" }}

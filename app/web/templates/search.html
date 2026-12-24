@@ -5,4 +5,5 @@
 <h1>{{ s.prompt }}</h1>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 {% include "_search_live.html" %}
+<script src="{{ url_for('static', path='viewer.js') }}" defer></script>
 {% endblock %}

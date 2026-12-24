@@ -266,3 +266,29 @@ def test_request_clip_centers_on_track(con):
     assert db.request_clip(con, sid, 1)["status"] == "queued"  # 오류였으면 다시 줄 세운다
     db.update_clip(con, got["id"], status="done", path="o.mp4")
     assert db.request_clip(con, sid, 1)["status"] == "done"  # 다 자른 것은 그대로
+
+
+def test_request_delete_search_blocks_running_and_hides_others(con):
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    assert "없는" in db.request_delete_search(con, 999)
+    db.update_search(con, sid, status="running")
+    assert "끝난 뒤" in db.request_delete_search(con, sid)
+    db.update_search(con, sid, status="queued")
+    assert db.request_delete_search(con, sid) is None
+    assert db.list_searches(con) == [] and db.claim_search(con) is None  # 대기 중이던 것은 돌지 않는다
+    assert db.request_delete(con, "000000") is None  # 지우는 검색은 영상 지우기를 막지 않는다
+    db.update_search(con, sid, status="error")
+    assert not db.resume_search(con, sid)
+    assert db.has_pending(con)
+
+
+def test_search_with_running_clip_waits(con):
+    sid = db.add_search(con, "x", ["000000"], 0, 0.5)
+    db.update_search(con, sid, status="done")
+    for idx, status in ((1, "running"), (2, "queued")):
+        con.execute("INSERT INTO clips (search_id, idx, source, start_s, length_s, status, created_at) VALUES (?, ?, 'a', 0, 20, ?, '')",
+                    (sid, idx, status))
+    db.request_delete_search(con, sid)
+    assert db.get_clip(con, sid, 2) is None and db.searches_to_delete(con) == []
+    db.update_clip(con, db.get_clip(con, sid, 1)["id"], status="done")
+    assert [s["id"] for s in db.searches_to_delete(con)] == [sid]

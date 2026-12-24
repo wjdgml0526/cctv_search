@@ -4,16 +4,23 @@
   <title>{% if asking %}(답 필요) {% endif %}검색 · cctv_search</title>
   {% if rows %}
   <div class="srow shead">
-    <span>찾을 장면</span><span>영상</span><span>상태</span><span>진행</span><span>기준 이상</span><span>시작</span>
+    <span>찾을 장면</span><span>영상</span><span>상태</span><span>진행</span><span>기준 이상</span><span>시작</span><span></span>
   </div>
   {% for r in rows %}
   <div class="srow srow-{{ r.kind }}">
     <span><a href="/searches/{{ r.id }}{% if r.status == "done" %}/result{% endif %}">{{ r.prompt }}</a>{% if r.engine == "finder" %} <span class="badge">새 검색</span>{% endif %}</span>
-    <span class="hint">{% for line in r.video_label %}<span class="vline">{{ line }}</span>{% endfor %}</span>
+    <span class="hint">{% for line in r.video_label %}<span class="vline" title="{{ line }}">{{ line }}</span>{% endfor %}</span>
     <span><span class="sst sst-{{ r.kind }}">{{ r.state }}</span></span>
     <span>{% if r.engine == "finder" %}장면 {{ r.judged }}개{% else %}{{ r.judged }} / {{ r.max_photos or "제한 없음" }}{% endif %}</span>
     <span>{{ r.hits }}</span>
     <span class="hint">{{ r.when }}</span>
+    {% if r.status == "running" %}
+    <span><button type="submit" class="small" disabled title="끝난 뒤 지울 수 있습니다">지우기</button></span>
+    {% else %}
+    <form method="post" action="/searches/{{ r.id }}/delete"
+      data-confirm="이 검색의 기록과 검색하면서 생긴 파일을 지웁니다. 원본 영상과 전처리 결과는 남습니다. 되돌릴 수 없습니다. 지울까요?">
+      <button type="submit" class="small">지우기</button></form>
+    {% endif %}
   </div>
   {% if r.kind == "error" %}
   <div class="srow-why">

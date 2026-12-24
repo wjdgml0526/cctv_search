@@ -462,3 +462,58 @@ def test_check_clips_cuts_browser_mp4(tmp_path, monkeypatch):
                           "-of", "csv=p=0", a["path"]], capture_output=True, text=True, check=True).stdout.split()
     assert out[0] == "h264,320" and abs(float(out[1]) - 2) < 0.3
     assert b["status"] == "error" and "원본 영상이 없습니다" in b["error"]
+
+
+def test_delete_search_removes_only_its_own_files(tmp_path, monkeypatch):
+    from app.worker import clips, finder_job
+
+    out = tmp_path / "outputs"
+    monkeypatch.setattr(search_job, "OUT_DIR", out / "rank")
+    monkeypatch.setattr(search_job, "ASK_ROOT", out / "ask")
+    monkeypatch.setattr(finder_job, "OUT_DIR", out / "finder")
+    monkeypatch.setattr(clips, "OUT_DIR", out / "clips")
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000")])
+    old, new, keep = (db.add_search(con, p, ["000000"], 0, 0.5) for p in ("a", "b", "c"))
+    gone = [out / "rank" / f"t_a{x}" for x in (".state.json", ".json", ".md", ".maybe.md", ".sqlite", ".log")]
+    gone += [out / "ask" / str(old) / "q.json", out / "clips" / f"{old}-4.mp4", out / "finder" / f"web-{new}" / "view.json"]
+    stay = [out / "rank" / "t_ab.json", out / "ask" / str(keep) / "q.json", out / "clips" / f"{old}{old}-4.mp4",
+            out / "finder" / f"web-{keep}" / "view.json", tmp_path / "cache" / "sheets" / "000000" / "p.jpg"]
+    for f in gone + stay:
+        write(f, {})
+    db.update_search(con, old, status="done", state_path=str(out / "rank" / "t_a.state.json"))
+    db.update_search(con, new, status="error", finder_dir=str(out / "finder" / f"web-{new}"))
+    db.upsert_photos(con, old, [{"idx": 0, "seq": 0, "track_id": "t", "photo": str(stay[-1]), "p": 1, "reason": "", "label": "", "dense": 0}])
+    db.add_question(con, old, "q", {"text": "?", "options": ["a"], "multi": False, "data": {}})
+    for sid in (old, new):
+        assert db.request_delete_search(con, sid) is None
+    worker.delete_searches(con)
+    assert not [f for f in gone if f.exists()] and all(f.exists() for f in stay)
+    assert not (out / "ask" / str(old)).exists() and not (out / "finder" / f"web-{new}").exists()
+    assert [s["id"] for s in db.list_searches(con)] == [keep]
+    assert db.list_photos(con, old) == [] and db.question_paths(con, old) == {}
+
+
+def test_delete_search_ignores_paths_outside_its_folders(tmp_path, monkeypatch):
+    from app.worker import finder_job
+
+    monkeypatch.setattr(search_job, "OUT_DIR", tmp_path / "rank")
+    monkeypatch.setattr(finder_job, "OUT_DIR", tmp_path / "finder")
+    write(tmp_path / "else" / "x.state.json", {})
+    write(tmp_path / "finder" / "web-2" / "view.json", {})
+    s = {"id": 987654, "state_path": str(tmp_path / "else" / "x.state.json"), "finder_dir": str(tmp_path / "finder" / "web-2")}
+    assert search_job.files_of(s) == []
+
+
+def test_delete_search_retries_later_when_files_fail(tmp_path, monkeypatch):
+    con = db.connect(tmp_path / "app.sqlite")
+    db.upsert_videos(con, [video("000000")])
+    sid = db.add_search(con, "a", ["000000"], 0, 0.5)
+    db.request_delete_search(con, sid)
+
+    def fail(s):
+        raise OSError("권한 없음")
+
+    monkeypatch.setattr(search_job, "remove_files", fail)
+    worker.delete_searches(con)
+    assert db.get_search(con, sid)["deleting"] == 1
