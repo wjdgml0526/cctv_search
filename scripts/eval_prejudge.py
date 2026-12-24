@@ -58,6 +58,9 @@ VIDEO_FPS = 2.0  # llama.cpp는 영상에서 초당 2프레임을 뽑는다. 250
 VIDEO_NOTE = ("\n사진 대신 영상 하나로 준다. 영상의 프레임 하나가 사진의 칸 하나이고, 가운데가 볼 대상이다. "
               "영상은 실제보다 느리게 만들었다(실제 0.25초 간격을 0.5초로). 프레임들의 실제 영상 안 시각(ms): {}")
 
+FRAMES_NOTE = ("\n격자 사진 대신 프레임을 한 장씩 시간 순서로 준다. 사진 한 장이 칸 하나이고, 가운데가 볼 대상이다. "
+               "프레임들의 실제 영상 안 시각(ms): {}")
+
 JSON_NOTE = ('\n\n답은 JSON 한 줄로만 쓴다: {"answer": "yes" | "no" | "unsure", "reason": "...", "at_ms": 숫자 또는 null}')
 
 
@@ -111,6 +114,8 @@ class LlamaJudge:
                 content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}})
         if paths and paths[0].endswith(".mp4"):
             note = VIDEO_NOTE.format(times_ms)
+        elif paths and "/frames/" in paths[0]:
+            note = FRAMES_NOTE.format(times_ms)
         else:
             note = f"\n칸들의 영상 안 시각(ms): {times_ms}" if times_ms else ""
         content.append({"type": "text", "text": f"질문: {question}{note}"})
@@ -197,31 +202,56 @@ def meva_photos(item: dict, cache: dict) -> list[photos.Photo]:
     return ps
 
 
-def meva_video(ps: list[photos.Photo], side: int) -> str:
-    """judge 사진과 같은 칸(시각·박스)을 잘라 정사각형(side)으로 맞춘 뒤 초당 2프레임 mp4로 만든다."""
+def _squares(ps: list[photos.Photo], side: int) -> list:
+    """judge 사진과 같은 칸(시각·박스)을 잘라 검은 여백으로 정사각형(side×side, BGR)을 만든다."""
     import cv2
     import numpy as np
 
     from cctv.track import crop
 
     shots = [sh for p in ps for sh in p.shots]
-    out = OUT / "videos" / ps[0].video / f"{ps[0].scene}-{side}.mp4"
-    if out.exists():
-        return str(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
     frames = photos.read_frames(photos.source_of(ps[0].video), [sh.ms for sh in shots])
-    tmp = out.with_suffix(".tmp.mp4")
-    w = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), VIDEO_FPS, (side, side))
+    out = []
     for sh in shots:
         c = crop(frames[sh.ms], sh.box, photos.CROP_SCALE)
         h, wd = c.shape[:2]
         n = max(h, wd)
         sq = np.zeros((n, n, 3), c.dtype)
         sq[(n - h) // 2:(n - h) // 2 + h, (n - wd) // 2:(n - wd) // 2 + wd] = c
-        w.write(cv2.resize(sq, (side, side), interpolation=cv2.INTER_AREA if n > side else cv2.INTER_LINEAR))
+        out.append(cv2.resize(sq, (side, side), interpolation=cv2.INTER_AREA if n > side else cv2.INTER_LINEAR))
+    return out
+
+
+def meva_video(ps: list[photos.Photo], side: int) -> str:
+    """칸들을 초당 2프레임 mp4 하나로 만든다."""
+    import cv2
+
+    out = OUT / "videos" / ps[0].video / f"{ps[0].scene}-{side}.mp4"
+    if out.exists():
+        return str(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp.mp4")
+    w = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), VIDEO_FPS, (side, side))
+    for sq in _squares(ps, side):
+        w.write(sq)
     w.release()
     tmp.rename(out)
     return str(out)
+
+
+def meva_frames(ps: list[photos.Photo], side: int) -> list[str]:
+    """칸들을 프레임 사진(JPEG) 여러 장으로 만든다. 영상과 같은 자르기·크기."""
+    import cv2
+
+    d = OUT / "frames" / ps[0].video / f"{ps[0].scene}-{side}"
+    n = sum(len(p.shots) for p in ps)
+    paths = [str(d / f"{i:02d}.jpg") for i in range(n)]
+    if all(Path(x).exists() for x in paths):
+        return paths
+    d.mkdir(parents=True, exist_ok=True)
+    for x, sq in zip(paths, _squares(ps, side), strict=True):
+        cv2.imwrite(x, sq, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return paths
 
 
 def web4_items() -> list[dict]:
@@ -230,7 +260,7 @@ def web4_items() -> list[dict]:
              "photos": x["photos"]} for x in v if all(Path(p).exists() for p in x["photos"])]
 
 
-def run(kind: str, judge, out: Path, video_side: int = 0) -> None:
+def run(kind: str, judge, out: Path, video_side: int = 0, frames_side: int = 0) -> None:
     done = set()
     if out.exists():
         done = {json.loads(line)["id"] for line in out.read_text().splitlines()}
@@ -247,6 +277,8 @@ def run(kind: str, judge, out: Path, video_side: int = 0) -> None:
                 paths, ms = [p.path for p in ps], [round(s.ms) for p in ps for s in p.shots]
                 if video_side:
                     paths = [meva_video(ps, video_side)]
+                elif frames_side:
+                    paths = meva_frames(ps, frames_side)
             else:
                 paths, ms = it["photos"], []  # web-4 칸 시각은 사진 위 글자로만 남아 있다
             ans, info = judge(it["question"], paths, ms)
@@ -289,6 +321,8 @@ def main() -> None:
                     help="llama.cpp 서버 주소. 주면 --model은 결과 폴더 이름으로만 쓴다")
     ap.add_argument("--video", type=int, default=0, metavar="SIDE",
                     help="meva만: 격자 사진 대신 칸들을 SIDE×SIDE 영상(mp4)으로 넣는다(llama.cpp 서버에서만)")
+    ap.add_argument("--frames", type=int, default=0, metavar="SIDE",
+                    help="meva만: 격자 사진 대신 칸들을 SIDE×SIDE 사진 여러 장으로 넣는다(영상과 같은 자르기)")
     ap.add_argument("--tag", default="", help="결과 파일 이름 끝에 붙일 말(예: 서버 이미지 토큰 설정)")
     args = ap.parse_args()
     d = OUT / args.model.split("/")[-1]
@@ -298,12 +332,14 @@ def main() -> None:
         return
     if args.video and (args.kind != "meva" or not args.llama_url):
         raise SystemExit("--video는 meva와 --llama-url을 함께 쓸 때만 된다")
+    if args.frames and args.kind != "meva":
+        raise SystemExit("--frames는 meva에서만 된다")
     suffix = ("_oldsys" if args.system == "old" else "") + (f"_video{args.video}" if args.video else "") + \
-        (f"_{args.tag}" if args.tag else "")
+        (f"_frames{args.frames}" if args.frames else "") + (f"_{args.tag}" if args.tag else "")
     system = SYSTEMS[args.system]
     judge = (LlamaJudge(args.llama_url, system) if args.llama_url
              else LocalJudge(args.model, args.revision, system=system))
-    run(args.kind, judge, d / f"{args.kind}{suffix}.jsonl", args.video)
+    run(args.kind, judge, d / f"{args.kind}{suffix}.jsonl", args.video, args.frames)
 
 
 if __name__ == "__main__":
