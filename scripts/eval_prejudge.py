@@ -54,6 +54,10 @@ OLD_SYSTEM = """너는 CCTV 사진을 보고 질문에 답하는 판단자다.
 - at_ms는 가장 잘 보이는 칸의 시각(영상 안 ms)을 알면 적고, 모르면 null이다."""
 SYSTEMS = {"new": SYSTEM, "old": OLD_SYSTEM}
 
+VIDEO_FPS = 2.0  # llama.cpp는 영상에서 초당 2프레임을 뽑는다. 250ms 간격 칸을 다 넣으려고 2배 느린 영상으로 만든다
+VIDEO_NOTE = ("\n사진 대신 영상 하나로 준다. 영상의 프레임 하나가 사진의 칸 하나이고, 가운데가 볼 대상이다. "
+              "영상은 실제보다 느리게 만들었다(실제 0.25초 간격을 0.5초로). 프레임들의 실제 영상 안 시각(ms): {}")
+
 JSON_NOTE = ('\n\n답은 JSON 한 줄로만 쓴다: {"answer": "yes" | "no" | "unsure", "reason": "...", "at_ms": 숫자 또는 null}')
 
 
@@ -98,9 +102,17 @@ class LlamaJudge:
         import subprocess
         import urllib.request
 
-        content = [{"type": "image_url", "image_url": {
-            "url": "data:image/jpeg;base64," + base64.b64encode(Path(p).read_bytes()).decode()}} for p in paths]
-        note = f"\n칸들의 영상 안 시각(ms): {times_ms}" if times_ms else ""
+        content = []
+        for p in paths:
+            b64 = base64.b64encode(Path(p).read_bytes()).decode()
+            if p.endswith(".mp4"):
+                content.append({"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + b64}})
+            else:
+                content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}})
+        if paths and paths[0].endswith(".mp4"):
+            note = VIDEO_NOTE.format(times_ms)
+        else:
+            note = f"\n칸들의 영상 안 시각(ms): {times_ms}" if times_ms else ""
         content.append({"type": "text", "text": f"질문: {question}{note}"})
         body = {"messages": [{"role": "system", "content": self.system + JSON_NOTE},
                              {"role": "user", "content": content}],
@@ -185,13 +197,40 @@ def meva_photos(item: dict, cache: dict) -> list[photos.Photo]:
     return ps
 
 
+def meva_video(ps: list[photos.Photo], side: int) -> str:
+    """judge 사진과 같은 칸(시각·박스)을 잘라 정사각형(side)으로 맞춘 뒤 초당 2프레임 mp4로 만든다."""
+    import cv2
+    import numpy as np
+
+    from cctv.track import crop
+
+    shots = [sh for p in ps for sh in p.shots]
+    out = OUT / "videos" / ps[0].video / f"{ps[0].scene}-{side}.mp4"
+    if out.exists():
+        return str(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frames = photos.read_frames(photos.source_of(ps[0].video), [sh.ms for sh in shots])
+    tmp = out.with_suffix(".tmp.mp4")
+    w = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), VIDEO_FPS, (side, side))
+    for sh in shots:
+        c = crop(frames[sh.ms], sh.box, photos.CROP_SCALE)
+        h, wd = c.shape[:2]
+        n = max(h, wd)
+        sq = np.zeros((n, n, 3), c.dtype)
+        sq[(n - h) // 2:(n - h) // 2 + h, (n - wd) // 2:(n - wd) // 2 + wd] = c
+        w.write(cv2.resize(sq, (side, side), interpolation=cv2.INTER_AREA if n > side else cv2.INTER_LINEAR))
+    w.release()
+    tmp.rename(out)
+    return str(out)
+
+
 def web4_items() -> list[dict]:
     v = json.loads(Path("outputs/finder/web-4/view.json").read_text())["verdicts"]
     return [{"set": "web4", "scene": x["scene_id"], "question": x["question"], "terra": x["answer"],
              "photos": x["photos"]} for x in v if all(Path(p).exists() for p in x["photos"])]
 
 
-def run(kind: str, judge: LocalJudge, out: Path) -> None:
+def run(kind: str, judge, out: Path, video_side: int = 0) -> None:
     done = set()
     if out.exists():
         done = {json.loads(line)["id"] for line in out.read_text().splitlines()}
@@ -206,6 +245,8 @@ def run(kind: str, judge: LocalJudge, out: Path) -> None:
             if kind == "meva":
                 ps = meva_photos(it, cache)
                 paths, ms = [p.path for p in ps], [round(s.ms) for p in ps for s in p.shots]
+                if video_side:
+                    paths = [meva_video(ps, video_side)]
             else:
                 paths, ms = it["photos"], []  # web-4 칸 시각은 사진 위 글자로만 남아 있다
             ans, info = judge(it["question"], paths, ms)
@@ -217,14 +258,12 @@ def run(kind: str, judge: LocalJudge, out: Path) -> None:
 
 
 def report(d: Path) -> None:
-    for name in ("meva", "web4", "web4_oldsys"):
-        p = d / f"{name}.jsonl"
-        if not p.exists():
-            continue
+    for p in sorted(d.glob("*.jsonl")):
+        name = p.stem
         rows = [json.loads(line) for line in p.read_text().splitlines()]
         print(f"\n== {name} ({len(rows)}건, 평균 {sum(r['sec'] for r in rows) / len(rows):.1f}초, "
               f"최대 VRAM {max(r['vram_gb'] for r in rows)}GB)")
-        if name == "meva":
+        if name.startswith("meva"):
             for act in QUESTIONS:
                 for s in ("pos", "neg"):
                     xs = [r for r in rows if r["act"] == act and r["set"] == s]
@@ -248,17 +287,23 @@ def main() -> None:
                     help="old: web-4 때 terra가 받은 지시문. 결과 파일 이름에 _oldsys가 붙는다")
     ap.add_argument("--llama-url", default=None,
                     help="llama.cpp 서버 주소. 주면 --model은 결과 폴더 이름으로만 쓴다")
+    ap.add_argument("--video", type=int, default=0, metavar="SIDE",
+                    help="meva만: 격자 사진 대신 칸들을 SIDE×SIDE 영상(mp4)으로 넣는다(llama.cpp 서버에서만)")
+    ap.add_argument("--tag", default="", help="결과 파일 이름 끝에 붙일 말(예: 서버 이미지 토큰 설정)")
     args = ap.parse_args()
     d = OUT / args.model.split("/")[-1]
     d.mkdir(parents=True, exist_ok=True)
     if args.kind == "report":
         report(d)
         return
-    suffix = "_oldsys" if args.system == "old" else ""
+    if args.video and (args.kind != "meva" or not args.llama_url):
+        raise SystemExit("--video는 meva와 --llama-url을 함께 쓸 때만 된다")
+    suffix = ("_oldsys" if args.system == "old" else "") + (f"_video{args.video}" if args.video else "") + \
+        (f"_{args.tag}" if args.tag else "")
     system = SYSTEMS[args.system]
     judge = (LlamaJudge(args.llama_url, system) if args.llama_url
              else LocalJudge(args.model, args.revision, system=system))
-    run(args.kind, judge, d / f"{args.kind}{suffix}.jsonl")
+    run(args.kind, judge, d / f"{args.kind}{suffix}.jsonl", args.video)
 
 
 if __name__ == "__main__":
