@@ -209,7 +209,7 @@ class Ledger:
                     raise KeyError(f"한도를 정하지 않은 검색: {search_id}(open_search 먼저)")
                 cap = b[0] - (0 if final else FINISH_KRW * 1000)
                 left = cap - self._used(c, search_id)
-                if need > left:
+                if need > left and need > 0:  # 0원 호출(로컬 판단)은 한도를 넘어도 막지 않는다
                     raise OverBudget(search_id, _krw(need), _krw(max(left, 0)))
             cur = c.execute(
                 """INSERT INTO calls (search_id, step, model, status, final, photos, est_input_tokens,

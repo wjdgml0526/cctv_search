@@ -2,7 +2,9 @@
 
 실행(프로젝트 폴더에서): uv run --env-file .env python cctv_search.py serve  (웹과 함께 띄운다)
 
-- 검색 줄: 동시에 MAX_SEARCHES개까지(OpenAI API로 판단해 GPU를 쓰지 않는다).
+- 검색 줄: 동시에 MAX_SEARCHES개까지. 새 검색의 판단이 로컬 Qwen3.6(CCTV_JUDGE=qwen)이면 판단 묶음 동안 GPU를
+  쓴다. GPU를 크게 쓰는 일(판단 묶음, 자세 훑기, GPU run_code, 전처리 GPU 단계)은 GPU 잠금(cctv/finder/gpu.py)으로
+  한 번에 하나씩 한다.
 - 전처리 줄: 한 번에 하나(GPU를 쓴다). 영상마다 단계(움직임 → 사람·물건 → 합치기 → 사진 → 구역)를 차례로 돈다.
 - 시작할 때와 몇 분마다 cache/와 서버 폴더를 훑어 videos·sources 표를 채운다.
 - 브라우저로 다 올라간 파일은 바로 등록하고 전처리를 줄 세운다.

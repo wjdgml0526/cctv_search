@@ -152,3 +152,33 @@ def test_crop_cuts_the_box_at_the_right_time(video):
     # 조각(72×72)이 칸 가운데(x 14~)에 놓이고 상자는 조각의 10~60 자리다
     left, right = img[photos.LABEL_H + 40, 30:70], img[photos.LABEL_H + 40, 130:170]
     assert left.max() < 100 < right.min()  # 1초에는 상자가 없고 3초에는 있다
+
+
+def test_plan_singles_one_shot_per_photo():
+    s = Scene(VIDEO, 0, 2000, box=(100, 100, 150, 200), track="t1")
+    boxes = [(0.0, 10, 10, 60, 110), (1000.0, 20, 10, 70, 110)]
+    ps = photos.plan_singles(s, 1000, boxes=boxes)
+    assert [p.shots[0].box for p in ps] == [(10, 10, 60, 110), (20, 10, 70, 110), (20, 10, 70, 110)]
+    assert all(p.single and p.layout == (1, 1) and p.cell == (320, 320) for p in ps)
+    assert len({p.path for p in ps}) == 3 and ps == photos.plan_singles(s, 1000, boxes=boxes)
+    fr = photos.plan_singles(s, 1000, mode="frame", boxes=boxes)
+    assert all(p.cell == (640, 360) and p.shots[0].box is None and p.shots[0].mark for p in fr)
+    assert {p.path for p in fr}.isdisjoint(p.path for p in ps)
+    assert len(photos.plan_singles(Scene(VIDEO, 0, 10_000, box=(0, 0, 5, 5)), 200, max_shots=12)) == 12
+    with pytest.raises(ValueError):
+        photos.plan_singles(Scene(VIDEO, 0, 1000), 500)  # 자를 곳이 없다
+
+
+def test_make_singles(video):
+    s = Scene(VIDEO, 3000, 4000, box=(10, 10, 60, 60))
+    crop_ps = photos.plan_singles(s, 1000)
+    frame_ps = photos.plan_singles(s, 1000, mode="frame")
+    make(crop_ps + frame_ps)
+    c = cv2.imread(crop_ps[0].path)
+    assert c.shape[:2] == (320, 320)
+    assert c[160, 160].min() > 200  # 상자(흰색)가 가운데에 크게
+    f = cv2.imread(frame_ps[0].path).astype(int)
+    assert f.shape[:2] == (360, 640)
+    # 320×180 화면을 2배로 키워 꽉 채운다. 상자 위쪽 변 (y=20, x 30~110)에 빨간 테두리
+    edge = f[20, 40:100]
+    assert (edge[:, 2] > 150).all() and (edge[:, 0] < 100).all()

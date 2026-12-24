@@ -37,3 +37,21 @@ def test_run_writes_view_stops_on_question_and_resumes_with_reply(tmp_path, ws, 
     assert view["status"] == "done" and view["question"] is None
     assert view["confirmed"] == [v["scene_id"]] and view["result"]["status"] == "candidates"
     assert len(chat.seen) == 3
+
+
+def test_make_judge_fn_picks_the_model(tmp_path, monkeypatch):
+    from cctv.finder.judge import LlamaJudge
+    from cctv.finder.judge_server import ExternalServer, LlamaServer
+
+    monkeypatch.setenv("CCTV_JUDGE_URL", "http://127.0.0.1:9")
+    fn = finder_run.make_judge_fn("qwen", tmp_path)
+    assert isinstance(fn, LlamaJudge) and isinstance(fn.server, ExternalServer) and fn.local
+    monkeypatch.delenv("CCTV_JUDGE_URL")
+    fn = finder_run.make_judge_fn("qwen", tmp_path)
+    assert isinstance(fn.server, LlamaServer) and fn.server.log == tmp_path / "judge_server.log"
+    try:
+        finder_run.make_judge_fn("gemma", tmp_path)
+    except ValueError as e:
+        assert "gemma" in str(e)
+    else:
+        raise AssertionError("없는 판단 모델은 오류")

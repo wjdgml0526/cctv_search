@@ -537,3 +537,65 @@ def chat_tool(chat, loop, name):
     finally:
         conn.close()
     return next(m.content for m in reversed(snap.values["messages"]) if isinstance(m, ToolMessage) and m.name == name)
+
+
+def test_check_all_with_local_judge_shows_a_no_sample_without_blocking(tmp_path, led, ws):  # noqa: F811
+    from cctv.finder.coverage import NO_SAMPLE_NOTE
+
+    judge, calls = judge_of(tmp_path, led, answer=lambda ps: "no")
+    judge.local = True  # 로컬 판단(Qwen3.6)처럼
+    fin = ("finish", {"status": "not_found", "summary": "이 범위에서 못 찾음", "scene_ids": []})
+    chat = FakeChat([
+        ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, CODE(name="people_all"), SCOPE(sets=["people_all"])),
+        ai(("judge", {"question": "상자를 드나?", "set": "people_all", "scene_ids": None, "limit": 40,
+                      "mode": "crop", "step_ms": 1000})),
+        ai(("sample_gaps", {"n": 2})),
+        ai(("judge", {"question": "상자를 드나?", "set": "gaps", "scene_ids": None, "limit": 40, "mode": "frame",
+                      "step_ms": 1000})),
+        ai(fin),  # 못 찾았으니 먼저 묻는다(표본은 아직 고르지 않는다)
+        ai(fin),
+    ])
+    loop = make(chat, led, ws, tmp_path, judge=judge, sandbox=ALL_SET())
+    v = run(loop, "무거운 물건 든 사람 전부")
+    assert v["question"]["kind"] == "budget" and not v.get("no_sample")
+    v = run(loop, "x", reply={"more": False})
+    assert v["status"] == "done" and len(calls) == 4
+    nos = v["sets"]["people_all"] + v["sets"]["gaps"]
+    assert sorted(v["no_sample"]) == sorted(nos)  # no가 4개뿐이라 모두(최소 5개)
+    assert all(v["shown"][i] == NO_SAMPLE_NOTE for i in nos)
+    r = v["result"]
+    assert r["no_sample"] == v["no_sample"] and r["coverage"]["no_sample"] == {"shown": 4, "no_total": 4}
+    assert "Qwen3.6" in chat.seen[0][0].content and "terra" not in chat.seen[0][0].content
+
+
+def test_no_sample_size_and_seed():
+    from cctv.finder.coverage import no_sample
+
+    def state(n_no, n_yes=3):
+        v = {f"n{i}": {"answer": "no"} for i in range(n_no)} | {f"y{i}": {"answer": "yes"} for i in range(n_yes)}
+        return {"verdicts": v}
+
+    assert len(no_sample(state(3), "s")) == 3
+    assert len(no_sample(state(30), "s")) == 5
+    assert len(no_sample(state(120), "s")) == 12
+    assert len(no_sample(state(500), "s")) == 20
+    assert no_sample(state(120), "s") == no_sample(state(120), "s") != no_sample(state(120), "t")
+    assert all(i.startswith("n") for i in no_sample(state(50), "s"))
+
+
+def test_terra_judge_prompt_and_no_sample_off(tmp_path, led, ws):  # noqa: F811
+    from cctv.finder.loop import first_messages
+
+    assert "terra" in first_messages("x", 1000)[0].content and "JUDGE_TERRA" not in first_messages("x", 1000)[0].content
+    judge, _ = judge_of(tmp_path, led, answer=lambda ps: "no")
+    assert not judge.local
+    chat = FakeChat([ai(("set_mode", {"mode": "all", "reason": "전부"}), RANK, CODE(name="people_all"),
+                        SCOPE(sets=["people_all"], gap_samples=0)),
+                     ai(("judge", {"question": "q", "set": "people_all", "scene_ids": None, "limit": 40,
+                                   "mode": "crop", "step_ms": 1000})),
+                     ai(("finish", {"status": "stopped", "summary": "s", "scene_ids": []})),
+                     ai(("finish", {"status": "stopped", "summary": "s", "scene_ids": []}))])
+    loop = make(chat, led, ws, tmp_path, judge=judge, sandbox=ALL_SET())
+    run(loop, "x")
+    v = run(loop, "x", reply={"more": False})
+    assert v["status"] == "done" and "no_sample" not in v["result"] and v["shown"] == {}

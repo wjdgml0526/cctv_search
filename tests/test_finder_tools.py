@@ -139,6 +139,7 @@ def test_scene_photos_follow_the_track_and_fall_back_to_frame(ws):
     ps = ws.scene_photos(Scene(VIDEO, 0, 2000, box=(0, 0, 10, 10), track="t1"), "crop", 1000)
     assert [sh.box for p in ps for sh in p.shots] == [(0, 0, 40, 80), (0, 0, 40, 80), (100, 50, 140, 130)]
     assert all((ws.out_dir / VIDEO / p.path.split("/")[-1]).exists() for p in ps)
+    assert all(p.single and len(p.shots) == 1 and p.cell == (320, 320) for p in ps)  # 순간마다 낱장
     whole = ws.scene_photos(Scene(VIDEO, 0, 2000), "crop", 50)  # 자를 곳이 없으면 화면 전체, 간격은 200ms 이상
     assert all(sh.box is None for p in whole for sh in p.shots)
     assert [sh.ms for p in whole for sh in p.shots][:2] == [0, 200]

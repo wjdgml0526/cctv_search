@@ -20,6 +20,7 @@ import base64
 import json
 import sqlite3
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime
 from operator import add
 from pathlib import Path
@@ -38,7 +39,15 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
 
 from cctv.finder.cost import Ledger, OverBudget
-from cctv.finder.coverage import GAP_DEFAULT, coverage, sample_gaps, scope_scene_ids
+from cctv.finder.coverage import (
+    GAP_DEFAULT,
+    NO_SAMPLE_NOTE,
+    coverage,
+    no_sample,
+    sample_gaps,
+    scope_scene_ids,
+)
+from cctv.finder.gpu import gpu_lock
 from cctv.finder.judge import Judge
 from cctv.finder.photos import Scene
 from cctv.finder.sandbox import ASK_OVER_S, Sandbox
@@ -72,7 +81,7 @@ SYSTEM = """너는 CCTV 영상에서 사용자가 말한 장면을 찾는 검색
   그럴듯한 모름 장면은 show로 사람에게 보여 준다.
 - 장면은 번호(id)로 가리킨다. 도구 결과에 없는 번호를 지어내지 않는다.
 - 처음에 set_mode로 one(하나 찾으면 끝) 또는 all(빠짐없이 확인)을 정한다. 사용자가 바꾸면 따른다.
-- judge는 돈이 든다. 점수 순 위쪽부터 조금씩(예: 10~20장면) 보고, 결과를 보고 다음을 정한다.
+JUDGE_TERRA
   one이면 그럴듯한 후보가 나오는 대로 show로 보여 준다. 사람이 '찾았다'고 확인하면 검색이 끝난다.
 - 못 찾았다(not_found)거나 여기서 멈추겠다(stopped)고 finish하면, 시스템이 먼저 사용자에게 더 찾을지 묻는다.
   사용자가 더 찾기를 고르면 아직 쓰지 않은 방법으로 이어 간다. 사용자가 그만하기로 하면 그때 finish로 정리한다.
@@ -112,6 +121,7 @@ class State(TypedDict, total=False):
     scope: dict | None  # 끝까지 확인의 범위와 기준(set_scope)
     confirmed: Annotated[dict, _merge]  # 사람이 "이 장면이 맞다"고 한 장면 번호
     final_calls: int
+    no_sample: list  # 끝까지 확인을 끝낼 때 사람에게 보여 준 no 표본(로컬 판단일 때)
 
 
 def make_planner(model: str = MODEL, effort: str = "medium", max_output: int = MAX_OUTPUT):
@@ -149,13 +159,23 @@ def _chars(msgs: list) -> int:
 
 
 MODE_NAMES = {"one": "하나 찾기(one)", "all": "끝까지 확인(all)"}
+JUDGE_NOTES = {
+    False: "- judge는 돈이 든다(판단 모델 terra). 점수 순 위쪽부터 조금씩(예: 10~20장면) 보고, 결과를 보고 다음을 정한다.",
+    True: "- judge는 로컬 판단 모델(Qwen3.6)이 본다. 돈은 들지 않지만 장면 하나에 1~2초 걸리고 그동안 GPU를 쓴다. "
+          "점수 순 위쪽부터 묶음으로(예: 20~40장면) 보고, 결과를 보고 다음을 정한다.\n"
+          "  이 판단 모델은 모름(unsure)을 거의 쓰지 않는다. no도 틀릴 수 있다.",
+}
 
 
-def first_messages(prompt: str, limit_krw: int, mode: str = "") -> list:
+def system_prompt(judge_local: bool = False) -> str:
+    return SYSTEM.replace("JUDGE_TERRA", JUDGE_NOTES[judge_local])
+
+
+def first_messages(prompt: str, limit_krw: int, mode: str = "", judge_local: bool = False) -> list:
     text = f"요청: {prompt}\n비용 한도: {limit_krw}원(넘으면 사람에게 더 쓸지 묻는다)."
     if mode in MODE_NAMES:
         text += f"\n사용자가 검색 방식을 {MODE_NAMES[mode]}로 정했다. set_mode로 바꾸지 않는다."
-    return [SystemMessage(SYSTEM), HumanMessage(text)]
+    return [SystemMessage(system_prompt(judge_local)), HumanMessage(text)]
 
 
 def _refused_before_billing(e: Exception) -> bool:
@@ -362,11 +382,23 @@ class Loop:
                 # 사람이 그만하라고 하기 전에는 못 찾은 채로 끝내지 않는다: 먼저 더 찾을지 묻는다
                 out["pending"] = {"kind": "more", "status": args["status"]}
                 return {"ok": False, "asked": "끝내기 전에 사용자에게 더 찾을지 묻는다. 답은 다음 메시지로 온다."}, {}
+            done: dict = {"status": "done"}
+            picked = []
+            if view.get("mode") == "all" and self.judge is not None and self.judge.local:
+                # no를 버려도 되는지 시험하기 전까지: no 표본을 사람에게 보여 준다(finish를 막지 않는다)
+                picked = no_sample(view, self.id)
+                out["shown"] |= {i: NO_SAMPLE_NOTE for i in picked if i not in view["shown"]}
+                view = {**view, "shown": {**view["shown"], **out["shown"]}, "no_sample": picked}
+                done["no_sample"] = picked
+                cov = coverage(view, self.ws) if view.get("scope") else None
+                self.trace("no_sample", scenes=picked)
             result = {"status": args["status"], "summary": args.get("summary", ""), "scene_ids": ids,
                       "scenes": [known[i] for i in ids], "mode": view.get("mode", ""), "coverage": cov}
+            if picked:
+                result["no_sample"] = picked
             if unknown:
                 result["unknown_ids"] = unknown
-            return {"ok": True, "unknown_ids": unknown}, {"status": "done", "result": result}
+            return {"ok": True, "unknown_ids": unknown, "no_sample_shown": len(picked)}, done | {"result": result}
         raise ValueError(f"없는 도구: {name}")
 
     def _view(self, s: State, out: dict) -> dict:
@@ -434,7 +466,8 @@ class Loop:
             return {"error": "사람이 이 긴 GPU 작업을 허락하지 않았다. 더 짧게 나누거나 다른 방법을 쓴다."}
         data = self.ws.code_data(args.get("videos"), self.dir / "code")
         gpu = bool(args.get("gpu"))
-        run = self.sandbox.run(args["code"], data, int(args.get("timeout_s") or 300), gpu)
+        with gpu_lock() if gpu else nullcontext():  # 판단 서버·전처리와 GPU를 나눠 쓰지 않는다
+            run = self.sandbox.run(args["code"], data, int(args.get("timeout_s") or 300), gpu)
         if gpu and not run.reused:
             self.ledger.add_gpu(self.id, "run_code", run.seconds, note=str(args.get("purpose", ""))[:200])
         res = run.to_dict()
@@ -650,7 +683,8 @@ def run(loop: Loop, prompt: str, limit_krw: int = 1000, db: Path | None = None, 
 
         with tracing_context(enabled=False):
             if not snap.values:
-                go({"messages": first_messages(prompt, limit_krw, mode), "steps": 0, "status": "",
+                local = bool(loop.judge is not None and loop.judge.local)
+                go({"messages": first_messages(prompt, limit_krw, mode, local), "steps": 0, "status": "",
                     "mode": mode if mode in MODE_NAMES else ""})
             elif snap.interrupts:
                 if reply is None:

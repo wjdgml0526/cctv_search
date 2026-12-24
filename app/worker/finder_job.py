@@ -5,6 +5,7 @@
 - 검색 중에 사람이 바꾼 방식(searches.mode)과 "이 장면이 맞다"(search_photos.confirmed)는 inbox.json으로 넘긴다.
 - 판단한 장면은 search_photos에 옮긴다(track_id 칸 = 장면 번호, p = 예 1 / 모름 0.5 / 아니오 0).
 - 금액은 DB에 옮기지 않는다(비용 장부 data/cost.sqlite에만 있다).
+- 판단 모델은 CCTV_JUDGE(qwen / terra, 기본 qwen)로 정해 job.json에 적는다. 검색마다 처음 정한 것을 계속 쓴다.
 """
 
 import hashlib
@@ -20,6 +21,8 @@ from app import db
 OUT_DIR = Path("outputs/finder")
 MODEL = os.environ.get("CCTV_MODEL", "gpt-6.1-terra")
 ZONES_DIR = os.environ.get("CCTV_ZONES", "cache/zones_terra")
+JUDGE = os.environ.get("CCTV_JUDGE", "qwen")
+NO_SAMPLE_MARK = "[no 표본] "
 LIMIT_KRW = 1000
 SCORE = {"yes": 1.0, "unsure": 0.5, "no": 0.0}
 WORD = {"yes": "예", "unsure": "모름", "no": "아니오"}
@@ -34,7 +37,7 @@ def prepare(s: dict, out_dir: Path | None = None) -> dict:
     d = folder(s, out_dir)
     d.mkdir(parents=True, exist_ok=True)
     job = {"search_id": s["id"], "prompt": s["prompt"], "videos": s["videos"], "limit_krw": LIMIT_KRW,
-           "mode": s.get("mode") or "", "zones_dir": ZONES_DIR}
+           "mode": s.get("mode") or "", "zones_dir": ZONES_DIR, "judge": JUDGE}
     (d / "job.json").write_text(json.dumps(job, ensure_ascii=False, indent=1))
     return {"model": MODEL, "finder_dir": str(d), "log_path": str(d / "run.log")}
 
@@ -87,7 +90,8 @@ def _clock(start: datetime | None, ms: float) -> str:
 
 def photo_rows(view: dict, index: dict[str, int], starts: dict[str, datetime | None]) -> list[dict]:
     """판단한 장면 → search_photos 줄. index: 이미 옮긴 장면 번호 → 사진 번호."""
-    shown = set(view.get("shown", {})) | set(view.get("confirmed", [])) | set((view.get("result") or {}).get("scene_ids", []))
+    notes = view.get("shown", {})
+    shown = set(notes) | set(view.get("confirmed", [])) | set((view.get("result") or {}).get("scene_ids", []))
     rows, nxt = [], max(index.values(), default=-1) + 1
     for v in view.get("verdicts", []):
         sid = v["scene_id"]
@@ -96,9 +100,14 @@ def photo_rows(view: dict, index: dict[str, int], starts: dict[str, datetime | N
         else:
             idx, nxt = nxt, nxt + 1
         start = starts.get(v["video"])
+        ps = v.get("photos") or [""]
+        reason = v.get("reason", "")
+        if str(notes.get(sid, "")).startswith("no 표본"):  # 판단 모델이 no라 한 것을 사람이 직접 보게 보여 준 장면
+            reason = NO_SAMPLE_MARK + reason
         rows.append({
-            "idx": idx, "seq": idx, "track_id": sid, "photo": (v.get("photos") or [""])[0],
-            "p": SCORE.get(v.get("answer")), "reason": v.get("reason", ""),
+            # 판단 사진은 순간마다 낱장이라 가운데 순간을 대표로 보인다(전체 동작은 장면 재생으로 본다)
+            "idx": idx, "seq": idx, "track_id": sid, "photo": ps[len(ps) // 2],
+            "p": SCORE.get(v.get("answer")), "reason": reason,
             "answers": [{"name": "판단", "answer": WORD.get(v.get("answer"), v.get("answer"))}],
             "label": f"{_clock(start, v['start_ms'])}–{_clock(start, v['end_ms'])}", "dense": 0,
             "video": v["video"], "start_ms": v["start_ms"], "end_ms": v["end_ms"], "shown": int(sid in shown),

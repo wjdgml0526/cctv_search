@@ -110,6 +110,18 @@ def test_photo_rows_keep_numbers_and_mark_shown():
     assert rows[0]["label"].startswith("00:01:00") and "00:01:04" in rows[0]["label"]
 
 
+def test_photo_rows_mark_no_samples_and_use_the_middle_frame():
+    b = verdict("b", "no") | {"photos": ["/tmp/b0.jpg", "/tmp/b1.jpg", "/tmp/b2.jpg"]}
+    v = view(verdicts=[b], shown={"b": "no 표본: 판단 모델이 no로 답한 장면"})
+    [r] = finder_job.photo_rows(v, {}, {"000000": START})
+    assert r["photo"] == "/tmp/b1.jpg" and r["shown"] == 1 and r["reason"] == "[no 표본] b 이유"
+
+
+def test_prepare_writes_the_judge(con):
+    _, s = finder_search(con)
+    assert json.loads((finder_job.folder(s) / "job.json").read_text())["judge"] == finder_job.JUDGE
+
+
 def test_sync_moves_photos_mode_question_and_writes_inbox(con):
     sid, s = finder_search(con)
     write_view(s, view(mode="one", verdicts=[verdict("a"), verdict("b", "no")],

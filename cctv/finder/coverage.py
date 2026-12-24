@@ -7,8 +7,12 @@
   안 나왔으면, 그런 구간의 최대 1 - 0.05^(1/n)에는 있을 수 있다(95% 기준. 20개면 약 14%, 30개면 약 10%).
 - 끝까지 확인에서 조건(missing)이 남아 있으면 코드가 finish(candidates / not_found)를 거절한다.
   status=stopped로는 언제든 끝낼 수 있고, 결과에 "여기까지만 봤다"는 범위가 함께 남는다.
+- no 표본: 로컬 판단 모델(Qwen3.6)은 모름을 거의 쓰지 않아 "모름은 다시 본다"가 일하지 않는다. no를 버려도
+  되는지 시험하기 전까지, 끝까지 확인을 끝낼 때 no로 답한 장면 중 무작위 표본을 사람에게 보여 준다(no_sample).
+  사람이 직접 보고 판단하는 용도라 finish를 막지 않는다.
 """
 
+import math
 import random
 
 from cctv.finder.photos import Scene
@@ -17,6 +21,8 @@ from cctv.finder.pose import load, pose_path, scanned, subtract, total, union
 GAP_HALF_MS = 1000.0
 GAP_DEFAULT = 20
 SCENE_PAD_MS = 1000.0  # 잡힌 장면이 앞뒤로 이만큼 덮는다고 본다
+NO_SAMPLE_RATE, NO_SAMPLE_MIN, NO_SAMPLE_MAX = 0.1, 5, 20
+NO_SAMPLE_NOTE = "no 표본: 판단 모델이 no로 답한 장면 중 무작위로 고른 것. 직접 보고 판단한다"
 
 
 def upper_95(n: int) -> float | None:
@@ -87,8 +93,29 @@ def coverage(state: dict, ws) -> dict:
     gaps = {"samples": len(gj), "hits": len(hits), "need": need, "unsure": gap_unsure}
     if gj and not hits:
         gaps["upper_95"] = upper_95(len(gj))
-    return {"scope": scope, "videos": per, "unjudged": len(unjudged), "unsure": len(unsure), "gaps": gaps,
-            "missing": missing}
+    out = {"scope": scope, "videos": per, "unjudged": len(unjudged), "unsure": len(unsure), "gaps": gaps,
+           "missing": missing}
+    if state.get("no_sample") is not None:  # 정보일 뿐 missing에 넣지 않는다
+        out["no_sample"] = {"shown": len(state["no_sample"]), "no_total": len(_no_ids(state))}
+    return out
+
+
+def _no_ids(state: dict) -> list[str]:
+    """no로 답한 장면: 범위 묶음과 빈 구간 표본(범위가 없으면 판단한 모든 장면)."""
+    verdicts = state.get("verdicts", {})
+    if state.get("scope"):
+        ids = scope_scene_ids(state) + state.get("sets", {}).get("gaps", [])
+    else:
+        ids = list(verdicts)
+    return [i for i in dict.fromkeys(ids) if verdicts.get(i, {}).get("answer") == "no"]
+
+
+def no_sample(state: dict, seed: str) -> list[str]:
+    """no로 답한 장면 중 10%(최소 5개, 최대 20개, no가 그보다 적으면 모두)를 무작위로. 같은 seed면 같다."""
+    nos = _no_ids(state)
+    n = min(len(nos), max(NO_SAMPLE_MIN, min(NO_SAMPLE_MAX, math.ceil(len(nos) * NO_SAMPLE_RATE))))
+    picked = set(random.Random(seed).sample(nos, n))
+    return [i for i in nos if i in picked]
 
 
 def sample_gaps(state: dict, ws, n: int, seed: str) -> list[Scene]:

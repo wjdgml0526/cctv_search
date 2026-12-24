@@ -8,6 +8,9 @@
 - 화면 전체(frame): 화면을 칸 크기로 줄인다. 그 시각의 트랙 박스(없으면 장면 상자)에 빨간 테두리를 그려
   어디를 볼지 알려 준다.
 - 한 장은 최대 960×800. 넘치면 다음 장으로 넘어가고, 경계에서 동작이 잘리지 않게 한 순간씩 겹친다.
+- 낱장(plan_singles): judge에는 순간마다 사진 한 장씩(프레임 방식)을 보낸다. 자르기는 정사각형 320(검은 여백),
+  화면 전체는 640×360(빨간 테두리)이다. 시각은 사진에 쓰지 않고 판단 질문 글에 적는다. 시험(MEVA 196장면)에서
+  격자보다 정답 yes가 terra·Qwen3.6 모두 약 2배였다.
 - 계획(plan)은 영상을 읽지 않고 늘 같게 나온다. 같은 계획은 같은 파일 이름이라 두 번 만들지 않는다.
 - 만들기(make)는 영상마다 한 번 처음부터 읽는다. 녹화기 영상은 시각으로 바로 건너뛰면 어긋날 수 있다.
 
@@ -40,6 +43,8 @@ BOX_GAP_MS = 1000.0  # 트랙 박스를 이보다 먼 시각에는 쓰지 않는
 SEEK_MIN_MS = 10_000.0  # 다음 시각이 이보다 멀면 건너뛴다
 SEEK_BACK_MS = 3000.0  # 건너뛸 때 목표보다 이만큼 앞에 내린다
 FRAME_TOL_MS = 1.0  # 이만큼 앞의 프레임은 그 시각 프레임으로 친다
+SINGLE_CROP = 320  # 낱장 자르기: 정사각형 한 변
+SINGLE_FRAME = (640, 360)  # 낱장 화면 전체
 
 
 @dataclass(frozen=True)
@@ -89,8 +94,9 @@ class Photo:
     video: str
     scene: str  # 장면 id
     shots: tuple[Shot, ...]
-    cell: tuple[int, int]  # 칸 (가로, 세로). 세로에 글자 띠가 들어 있다
+    cell: tuple[int, int]  # 칸 (가로, 세로). 세로에 글자 띠가 들어 있다(낱장은 띠 없음)
     layout: tuple[int, int]  # (열, 행)
+    single: bool = False  # 낱장(순간 하나, 시각 글자 없음)
 
     @property
     def span(self) -> tuple[float, float]:
@@ -229,6 +235,28 @@ def plan(scene: Scene, step_ms: float = 1000.0, pad_ms: float = 0.0, mode: str =
     return photos
 
 
+def plan_singles(scene: Scene, step_ms: float = 1000.0, pad_ms: float = 0.0, mode: str = "crop",
+                 boxes: list | None = None, max_shots: int | None = None, duration_ms: float | None = None,
+                 out_dir: Path | None = None) -> list[Photo]:
+    """장면의 순간마다 낱장 하나씩(judge의 프레임 방식). 시각·박스 고르기는 plan()과 같다."""
+    if mode not in ("crop", "frame"):
+        raise ValueError(f"mode는 crop 또는 frame: {mode}")
+    out_dir = out_dir or OUT_DIR
+    photos = []
+    for t in times(scene, step_ms, pad_ms, duration_ms, max_shots):
+        b = (box_at(boxes, t) if boxes else None) or scene.box
+        if mode == "frame":
+            shot, cell = Shot(t, None, b), SINGLE_FRAME
+        else:
+            if b is None:
+                raise ValueError(f"자를 곳이 없다(트랙 박스도 장면 상자도 없음): 장면 {scene.id} {t}ms. mode='frame'을 쓴다")
+            shot, cell = Shot(t, b), (SINGLE_CROP, SINGLE_CROP)
+        key = json.dumps(["single", shot.ms, shot.box, shot.mark, cell])
+        name = f"{scene.id}-s{hashlib.sha1(key.encode()).hexdigest()[:10]}.jpg"
+        photos.append(Photo(str(out_dir / scene.video / name), scene.video, scene.id, (shot,), cell, (1, 1), single=True))
+    return photos
+
+
 def plan_times(video: str, at_ms: list[float], mode: str = "frame", box: tuple | None = None,
                frame_size: tuple[int, int] = (1920, 1080), out_dir: Path | None = None) -> list[Photo]:
     """정해진 시각들을 한 장에 담는다(계획 LLM이 화면을 직접 볼 때). crop이면 box를 자른다."""
@@ -320,19 +348,45 @@ def read_frames(source: Path, ms_list: list[float]) -> dict[float, np.ndarray]:
     return out
 
 
+def _mark(f: np.ndarray, box) -> np.ndarray:
+    f = f.copy()
+    if box is not None:
+        x1, y1, x2, y2 = box
+        t = max(2, round(f.shape[1] / 400))
+        cv2.rectangle(f, (x1, y1), (x2, y2), (0, 0, 255), t)
+    return f
+
+
+def _letterbox(img: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """비율을 지켜 size 안에 넣고 남는 곳은 검게 둔다."""
+    W, H = size
+    h, w = img.shape[:2]
+    k = min(W / w, H / h)
+    nw, nh = max(1, round(w * k)), max(1, round(h * k))
+    img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR)
+    out = np.zeros((H, W, 3), np.uint8)
+    out[(H - nh) // 2:(H - nh) // 2 + nh, (W - nw) // 2:(W - nw) // 2 + nw] = img
+    return out
+
+
+def render_single(photo: Photo, frames: dict[float, np.ndarray]) -> np.ndarray:
+    """낱장: 자르기는 정사각형 여백 후 한 변으로, 화면 전체는 테두리를 그려 칸 크기로(시각 글자 없음)."""
+    s = photo.shots[0]
+    f = frames[s.ms]
+    c = _mark(f, s.mark) if s.box is None else crop(f, s.box, CROP_SCALE)
+    return _letterbox(c, photo.cell)
+
+
 def render(photo: Photo, frames: dict[float, np.ndarray], start=None) -> np.ndarray:
+    if photo.single:
+        return render_single(photo, frames)
     W, H = photo.cell
     cols, rows = photo.layout
     img = np.zeros((rows * H, cols * W, 3), np.uint8)
     for i, s in enumerate(photo.shots):
         f = frames[s.ms]
         if s.box is None:
-            f = f.copy()
-            if s.mark is not None:
-                x1, y1, x2, y2 = s.mark
-                t = max(2, round(f.shape[1] / 400))
-                cv2.rectangle(f, (x1, y1), (x2, y2), (0, 0, 255), t)
-            c = f
+            c = _mark(f, s.mark)
         else:
             c = crop(f, s.box, CROP_SCALE)
         k = min(1.0, W / c.shape[1], (H - LABEL_H) / c.shape[0])

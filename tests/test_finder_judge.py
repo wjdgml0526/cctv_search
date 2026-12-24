@@ -88,3 +88,100 @@ def test_bad_answer_format_is_an_error(parts):
     r = Judge("s1", FakeModel(answer="maybe"), led, ans).run([item(0)], "q")
     assert r.verdicts[0].answer == "error"
     assert _clean({"answer": "YES", "reason": "r", "at_ms": None}) == {"answer": "yes", "reason": "r", "at_ms": None}
+
+
+L = "qwen3.6-35b-a3b-iq4xs"
+FREE = {"input": Decimal(0), "cache_read": Decimal(0), "cache_write": Decimal(0), "output": Decimal(0)}
+
+
+class FakeLocal(FakeModel):
+    local = True
+    model = L
+    max_tokens = 256
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.sessions = 0
+        self.inside = False
+
+    def session(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def cm():
+            self.sessions += 1
+            self.inside = True
+            try:
+                yield
+            finally:
+                self.inside = False
+        return cm()
+
+    def __call__(self, question, photos):
+        assert self.inside  # 서버를 띄운 동안에만 부른다
+        return super().__call__(question, photos)
+
+
+def test_local_judge_opens_one_session_and_is_free(tmp_path):
+    led = Ledger(tmp_path / "cost.sqlite", {**PRICES, "models": {**PRICES["models"], L: FREE}})
+    led.open_search("s1", 50)  # 마무리 몫(50원)만 남아도 0원 판단은 막지 않는다
+    ans = Answers(tmp_path / "a.sqlite")
+    fake = FakeLocal(fail_on=[2])
+    j = Judge("s1", fake, led, ans)
+    assert j.model == L and j.workers == 1 and j.max_output == 256 and j.local
+    r = j.run([item(i) for i in range(3)], "q")
+    assert [v.answer for v in r.verdicts] == ["yes", "yes", "error"] and not r.budget_hit
+    assert fake.sessions == 1
+    s = led.summary("s1")
+    assert s["spent_krw"] == 0 and s["calls"] == 3 and s["gpu_s"] > 0  # 실패도 청구 없음, GPU 시간은 적는다
+    # 다 저장된 답이면 서버를 띄우지 않는다
+    j.run([item(i) for i in range(2)], "q")
+    assert fake.sessions == 1
+    ans.close()
+    led.close()
+
+
+def test_llama_judge_talks_to_the_server(tmp_path):
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from cctv.finder.judge import JSON_NOTE, SYSTEM, LlamaJudge, parse_json
+    from cctv.finder.judge_server import ExternalServer
+
+    seen = {}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            out = {"choices": [{"message": {"content": '답: {"answer": "no", "reason": "안 보인다", "at_ms": null}'}}],
+                   "usage": {"prompt_tokens": 900, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 5}}}
+            b = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        pics = []
+        for i in range(2):
+            f = tmp_path / f"{i}.jpg"
+            f.write_bytes(b"\xff\xd8jpeg")
+            pics.append(Photo(str(f), VIDEO, "x", (Shot(1000.0 * i, (0, 0, 5, 5)),), (320, 320), (1, 1), single=True))
+        lj = LlamaJudge(ExternalServer(f"http://127.0.0.1:{srv.server_port}/"))
+        ans, u = lj("물건을 내려놓나?", pics)
+    finally:
+        srv.shutdown()
+    assert ans == {"answer": "no", "reason": "안 보인다", "at_ms": None}
+    assert u == {"input_tokens": 900, "output_tokens": 20, "input_tokens_details": {"cached_tokens": 5}}
+    msgs = seen["body"]["messages"]
+    assert msgs[0]["content"] == SYSTEM + JSON_NOTE
+    parts = msgs[1]["content"]
+    assert [p["type"] for p in parts] == ["image_url", "image_url", "text"]
+    assert "[0, 1000]" in parts[-1]["text"] and seen["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert parse_json("없음") == {}

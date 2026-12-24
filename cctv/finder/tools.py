@@ -1,7 +1,7 @@
 """새 검색에서 계획 LLM이 부르는 도구: overview, look, rank, judge, run_code, scan_pose, set_scope, coverage,
 sample_gaps, show, ask, set_mode, finish.
 
-judge만 따로 LLM을 불러 돈이 든다(judge.py). look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다.
+judge는 따로 판단 모델을 부른다(judge.py: 로컬 Qwen3.6이면 GPU 시간, terra면 돈이 든다). look이 만든 사진은 다음 계획 호출의 입력이 되어 그때 비용이 든다.
 도구 결과는 계획 LLM이 읽을 짧은 글(JSON)이고, 장면은 번호로 넘긴다. 장면 전체는 루프 상태에 쌓아 두고
 이름 붙은 묶음(set)으로 다시 부른다. 예전 검색 코드(tools, rank, clip_rank, search)는 쓰지 않는다.
 """
@@ -15,6 +15,7 @@ import numpy as np
 
 from cctv.clip_index import KINDS, MOTION, TRACK, WHOLE, ClipIndex, load_index
 from cctv.finder import photos, pose
+from cctv.finder.gpu import gpu_lock
 from cctv.finder.photos import Scene
 from cctv.track import load_tracks
 from cctv.video import camera_key, start_time_or_none
@@ -26,7 +27,7 @@ SCENE_HALF_MS = 1000.0  # CLIP 표본 하나를 장면으로 만들 때 앞뒤 �
 NMS_MS = 4000.0  # 같은 영상·같은 종류에서 이보다 가까운 표본은 같은 장면으로 본다
 MIX_TAKE = 5  # mix: 종류마다 번갈아 꺼낼 장수
 MAX_JUDGE = 40  # judge 한 번에 볼 장면 수
-MAX_SHOTS = 12  # judge 장면 하나의 칸 수
+MAX_SHOTS = 12  # judge 장면 하나의 사진(순간) 수
 MAX_CODE_SCENES = 3000  # run_code 결과에서 받는 장면 수(끝까지 확인의 묶음은 잘리면 안 된다)
 
 
@@ -55,8 +56,8 @@ TOOLS = [
          "videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
          "name": {"type": "string", "description": "묶음 이름(나중에 이 이름으로 부른다)"}},
         ["phrase", "kind", "order", "videos", "name"]),
-    _fn("judge", "장면마다 사진을 만들어 판단 LLM에게 질문의 답(yes/no/unsure와 이유)을 받는다. 돈이 든다: "
-        "장면 하나에 사진 1~3장(약 650~2000토큰)과 판단 출력. 같은 질문으로 이미 본 장면은 다시 보내지 않는다. "
+    _fn("judge", "장면마다 순간별 사진(최대 12장)을 만들어 판단 모델에게 질문의 답(yes/no/unsure와 이유)을 받는다. "
+        "판단 모델과 비용은 지시문에 적혀 있다. 같은 질문으로 이미 본 장면은 다시 보내지 않는다. "
         "한 번에 40장면까지. 비용 한도에 걸리면 남은 장면은 보지 않고 멈춘다.",
         {"question": {"type": "string", "description": "사진만 보고 답할 수 있는 구체적인 질문(한국어)"},
          "set": {"type": ["string", "null"], "description": "이 묶음에서 아직 이 질문으로 안 본 장면을 순서대로"},
@@ -207,13 +208,14 @@ class Workspace:
         return self._tracks[video]
 
     def scene_photos(self, scene: Scene, mode: str, step_ms: float) -> list[photos.Photo]:
-        """judge에 보낼 장면 사진을 만든다. 트랙 장면은 트랙 박스를 따라간다. 자를 곳이 없으면 화면 전체로."""
+        """judge에 보낼 장면 사진(순간마다 낱장)을 만든다. 트랙 장면은 트랙 박스를 따라간다.
+        자를 곳이 없으면 화면 전체로."""
         self._check(scene.video)
-        size, dur = self.probe(scene.video)
+        _, dur = self.probe(scene.video)
         boxes = self.track_boxes(scene.video).get(scene.track) if scene.track else None
         if mode == "crop" and scene.box is None and not boxes:
             mode = "frame"
-        ps = photos.plan(scene, max(200.0, min(2000.0, step_ms)), 0.0, mode, boxes, MAX_SHOTS, dur, size, self.out_dir)
+        ps = photos.plan_singles(scene, max(200.0, min(2000.0, step_ms)), 0.0, mode, boxes, MAX_SHOTS, dur, self.out_dir)
         photos.make(ps, self.source)
         return ps
 
@@ -250,7 +252,8 @@ class Workspace:
             data = pose.load(path)
             item = {"scanned_now_s": round(pose.total(iv) / 1000, 1)}
             if iv:
-                samples, secs = pose.run_scan(self.source(v), iv, step, timeout_s)
+                with gpu_lock():  # 판단 서버·전처리와 GPU를 나눠 쓰지 않는다
+                    samples, secs = pose.run_scan(self.source(v), iv, step, timeout_s)
                 gpu_s += secs
                 for s, e in iv:
                     data = pose.merge(data, [x for x in samples if s <= x[0] <= e], s, e, step)

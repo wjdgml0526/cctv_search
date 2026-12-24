@@ -5,14 +5,19 @@
 - 답은 LangGraph 체크포인트 밖 저장소(Answers, SQLite)에 바로 적는다. 이어 하기로 도구 마디가 처음부터
   다시 돌아도, 같은 질문·같은 사진·같은 모델이면 저장한 답을 쓰고 다시 보내지 않는다.
   답을 적은 뒤 장부를 정산한다. 그 사이에 죽으면 장부에는 잡아 둔 금액이 남지만(과대) 두 번 보내지는 않는다.
+- 판단 모델은 둘 중 하나다. LlamaJudge(로컬 Qwen3.6, llama-server, 돈이 들지 않는다)와 OpenAIJudge(terra).
+  사진은 둘 다 순간마다 낱장(photos.plan_singles)이다. 로컬 판단은 묶음 동안 GPU 잠금을 잡고 서버를 띄운다.
 """
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,18 +25,23 @@ from cctv.finder.cost import Ledger, OverBudget
 from cctv.finder.photos import Photo, Scene
 
 MODEL = "gpt-6.1-terra"
+LOCAL_MODEL = "qwen3.6-35b-a3b-iq4xs"  # 장부·답 저장소에 적는 이름(config/prices.toml에 0원으로 있다)
+LOCAL_MAX_OUTPUT = 256
 MAX_OUTPUT = 1500  # 판단 하나의 최대 출력(추론 포함)
 WORKERS = 4
 ANSWERS = ("yes", "no", "unsure")
 
 SYSTEM = """너는 CCTV 사진을 보고 질문에 답하는 판단자다.
-- 사진 한 장에 여러 칸이 있고, 칸 위에 그 순간의 시각이 적혀 있다. 칸은 시간 순서다.
+- 한 장면의 프레임을 한 장씩 시간 순서로 준다. 사진 한 장이 한 순간이고, 각 사진의 영상 안 시각은 질문 글에
+  사진 순서대로 적혀 있다.
 - 빨간 테두리가 있으면 그 안이 볼 대상이다. 잘라 확대한 사진이면 가운데가 대상이다.
-- 사진에서 보이는 것만으로 답한다. 질문의 행동이나 대상이 보이면 yes, 보이는 칸들로 그것이 아니라고 판단할 수
-  있으면 no다. unsure는 판단에 꼭 필요한 부분(손, 물건 등)이 가려지거나 칸 사이에 빠져 정말 알 수 없을 때만
+- 사진에서 보이는 것만으로 답한다. 질문의 행동이나 대상이 보이면 yes, 보이는 프레임들로 그것이 아니라고 판단할
+  수 있으면 no다. unsure는 판단에 꼭 필요한 부분(손, 물건 등)이 가려지거나 프레임 사이에 빠져 정말 알 수 없을 때만
   쓰고, reason에 무엇이 가려졌거나 빠졌는지 적는다.
 - reason은 무엇을 보고 그렇게 판단했는지 한국어 한두 문장으로 쓴다.
-- at_ms는 가장 잘 보이는 칸의 시각(영상 안 ms)을 알면 적고, 모르면 null이다."""
+- at_ms는 가장 잘 보이는 프레임의 시각(영상 안 ms)을 알면 적고, 모르면 null이다."""
+
+JSON_NOTE = '\n\n답은 JSON 한 줄로만 쓴다: {"answer": "yes" | "no" | "unsure", "reason": "...", "at_ms": 숫자 또는 null}'
 
 SCHEMA = {
     "type": "object",
@@ -45,7 +55,7 @@ SCHEMA = {
 
 def _times_note(photos: list[Photo]) -> str:
     ms = [round(s.ms) for p in photos for s in p.shots]
-    return f"칸들의 영상 안 시각(ms): {ms}"
+    return f"프레임들의 영상 안 시각(ms, 사진 순서대로): {ms}"
 
 
 class OpenAIJudge:
@@ -71,6 +81,48 @@ class OpenAIJudge:
             reasoning={"effort": self.effort}, max_output_tokens=self.max_output, store=False,
         )
         return json.loads(r.output_text), r.usage
+
+
+def parse_json(text: str) -> dict:
+    """글에서 첫 JSON 객체를 꺼낸다. 없으면 빈 dict(_clean이 형식 오류로 처리한다)."""
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    try:
+        return json.loads(m[0]) if m else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+class LlamaJudge:
+    """로컬 Qwen3.6을 llama-server(OpenAI 호환 /v1/chat/completions)로 부른다. 돈은 들지 않는다.
+    server: judge_server.LlamaServer 또는 ExternalServer. session() 안에서만 부른다(Judge.run이 연다)."""
+
+    local = True
+
+    def __init__(self, server, model: str = LOCAL_MODEL, max_tokens: int = LOCAL_MAX_OUTPUT, timeout: float = 300):
+        self.server, self.model, self.max_tokens, self.timeout = server, model, max_tokens, timeout
+
+    def session(self):
+        return self.server.session()
+
+    def __call__(self, question: str, photos: list[Photo]) -> tuple[dict, dict]:
+        import base64
+        import urllib.request
+
+        content: list = []
+        for p in photos:
+            b64 = base64.b64encode(Path(p.path).read_bytes()).decode()
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        content.append({"type": "text", "text": f"질문: {question}\n{_times_note(photos)}"})
+        body = {"messages": [{"role": "system", "content": SYSTEM + JSON_NOTE}, {"role": "user", "content": content}],
+                "temperature": 0, "max_tokens": self.max_tokens, "chat_template_kwargs": {"enable_thinking": False}}
+        req = urllib.request.Request(self.server.url + "/v1/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            out = json.loads(r.read())
+        u = out.get("usage") or {}
+        usage = {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0),
+                 "input_tokens_details": {"cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)}}
+        return parse_json(out["choices"][0]["message"].get("content") or ""), usage
 
 
 class Answers:
@@ -140,11 +192,17 @@ def _clean(ans: dict) -> dict:
 
 
 class Judge:
-    def __init__(self, search_id: str, model_fn: Callable, ledger: Ledger, answers: Answers, model: str = MODEL,
-                 max_output: int = MAX_OUTPUT, workers: int = WORKERS,
-                 refused: Callable[[Exception], bool] = _refused_before_billing):
-        self.id, self.fn, self.ledger, self.answers, self.model = search_id, model_fn, ledger, answers, model
-        self.max_output, self.workers, self.refused = max_output, workers, refused
+    """model, max_output, workers, refused를 주지 않으면 판단 모델에 맞춘다(로컬: 한 번에 하나, 실패는 청구 없음)."""
+
+    def __init__(self, search_id: str, model_fn: Callable, ledger: Ledger, answers: Answers, model: str | None = None,
+                 max_output: int | None = None, workers: int | None = None,
+                 refused: Callable[[Exception], bool] | None = None):
+        self.local = bool(getattr(model_fn, "local", False))
+        self.id, self.fn, self.ledger, self.answers = search_id, model_fn, ledger, answers
+        self.model = model or getattr(model_fn, "model", None) or (LOCAL_MODEL if self.local else MODEL)
+        self.max_output = max_output or (getattr(model_fn, "max_tokens", None) if self.local else None) or MAX_OUTPUT
+        self.workers = workers or (1 if self.local else WORKERS)
+        self.refused = refused or ((lambda e: True) if self.local else _refused_before_billing)
 
     def estimate(self, question: str, photos: list[Photo]) -> int:
         """입력 토큰 어림(넉넉히): 사진 토큰 + 글자 하나를 토큰 하나로 + 틀 여유."""
@@ -182,9 +240,14 @@ class Judge:
             except OverBudget:
                 stop.set()
 
-        with ThreadPoolExecutor(self.workers) as ex:
+        new = any(self.answers.get(Answers.key(self.model, question, ps)) is None for _, ps in items)
+        session = getattr(self.fn, "session", None)
+        t0 = time.time()
+        with session() if (new and session) else nullcontext(), ThreadPoolExecutor(self.workers) as ex:
             for f in [ex.submit(work, i, sc, ps) for i, (sc, ps) in enumerate(items)]:
                 f.result()
+        if new and self.local:
+            self.ledger.add_gpu(self.id, "judge", time.time() - t0, note=f"{self.model} {len(items)}장면")
         for i, (sc, _) in enumerate(items):
             if i in results:
                 out.verdicts.append(results[i])

@@ -3,11 +3,12 @@
     python -m cctv.finder.run --dir outputs/finder/web-<번호> [--reply '{"more": true}']
 
 폴더에 둘 것(작업자가 쓴다):
-- job.json: {"search_id", "prompt", "videos", "limit_krw", "mode", "zones_dir"}
+- job.json: {"search_id", "prompt", "videos", "limit_krw", "mode", "zones_dir", "judge"}
+  judge: 판단 모델. qwen(로컬 Qwen3.6, judge_server.py가 묶음마다 띄운다) / terra. 없으면 terra(예전 검색 폴더).
 - inbox.json(없어도 됨): 검색 중에 사람이 보낸 것 {"mode": one/all, "confirmed": [장면 번호]}
 프로세스가 쓰는 것:
 - view.json: 마디가 끝날 때마다 웹에 보여 줄 상태(질문, 판단한 장면, 보여 준 장면, 결과, 본 범위). 금액은 없다.
-- graph.sqlite(체크포인트), answers.sqlite(판단 답), trace.jsonl, photos/, code/
+- graph.sqlite(체크포인트), answers.sqlite(판단 답), trace.jsonl, photos/, code/, judge_server.log(qwen일 때)
 사람에게 물을 것이 생기면 view.json의 question에 적고 끝난다(종료 코드 0). 답은 --reply로 주고 다시 띄운다.
 비용 장부는 CCTV_COST_DB(기본 data/cost.sqlite)에 검색 번호 web-<번호>로 적는다.
 """
@@ -20,7 +21,7 @@ from pathlib import Path
 
 from cctv.finder.cost import Ledger
 from cctv.finder.coverage import coverage
-from cctv.finder.judge import Answers, Judge, OpenAIJudge
+from cctv.finder.judge import Answers, Judge, LlamaJudge, OpenAIJudge
 from cctv.finder.loop import Loop, make_planner, run
 from cctv.finder.sandbox import Sandbox
 from cctv.finder.tools import Workspace
@@ -57,6 +58,20 @@ def view_of(values: dict, ws: Workspace | None = None, question: dict | None = N
             "result": values.get("result"), "coverage": cov}
 
 
+JUDGES = ("qwen", "terra")
+
+
+def make_judge_fn(kind: str, d: Path):
+    """job.json의 judge → 판단 모델 함수."""
+    if kind == "qwen":
+        from cctv.finder.judge_server import server_from_env
+
+        return LlamaJudge(server_from_env(log=d / "judge_server.log"))
+    if kind == "terra":
+        return OpenAIJudge()
+    raise ValueError(f"없는 판단 모델: {kind} (있는 것: {', '.join(JUDGES)})")
+
+
 def main(argv: list[str] | None = None, chat=None, judge_fn=None, sandbox=None, ws: Workspace | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, required=True)
@@ -70,7 +85,7 @@ def main(argv: list[str] | None = None, chat=None, judge_fn=None, sandbox=None, 
     try:
         ws = ws or Workspace(job["videos"], zones_dir=Path(job.get("zones_dir") or "cache/zones_terra"),
                              out_dir=d / "photos")
-        judge = Judge(sid, judge_fn or OpenAIJudge(), ledger, answers)
+        judge = Judge(sid, judge_fn or make_judge_fn(job.get("judge") or "terra", d), ledger, answers)
 
         def inbox() -> dict | None:
             try:
