@@ -86,7 +86,9 @@ TOOLS = [
          "name": {"type": ["string", "null"], "description": "scenes를 담을 묶음 이름"}},
         ["purpose", "code", "videos", "timeout_s", "gpu", "name"]),
     _fn("scan_pose", "고른 영상·구간에서 일정 간격으로 YOLO 자세 모델(사람 상자 + 관절 17개)을 돌려 저장한다. "
-        "돈은 들지 않고 GPU 시간이 든다(1시간 영상 0.5초 간격에 약 5분). 이미 훑은 구간은 다시 하지 않고, "
+        "전처리에서 영상 전체를 0.5초 간격으로 훑어 둔다(overview의 ready에 pose, 간격별 훑은 비율). "
+        "더 촘촘히 봐야 하거나 아직 훑지 않은 영상·구간만 부른다. "
+        "돈은 들지 않고 GPU 시간이 든다(1시간 영상 0.5초 간격에 약 3분). 이미 훑은 구간은 다시 하지 않고, "
         "다음 검색에서도 다시 쓴다. 결과는 run_code에서 manifest의 pose 경로로 읽고 cctv.finder.pose_features로 계산한다. 30분을 넘을 것 같으면 먼저 묻는다.",
         {"videos": {"type": ["array", "null"], "items": {"type": "string"}, "description": "null이면 모두"},
          "start_ms": {"type": ["number", "null"]}, "end_ms": {"type": ["number", "null"]},
@@ -180,6 +182,9 @@ class Workspace:
                 item["zones"] = zone_boxes(json.loads(zf.read_text()))
             item["ready"] = [k for k, p in (("tracks", self.cache / "candidates" / v / "tracks.json"),
                                             ("clip", self.cache / "clip" / v / "index.json")) if p.exists()]
+            if pd := self.pose_ready(v, dur):
+                item["ready"].append("pose")
+                item["pose"] = pd
             out.append(item)
         return {"videos": out, "note": "구역은 모델이 붙인 이름이라 틀릴 수 있다. 중요하면 look으로 확인한다."}
 
@@ -221,6 +226,18 @@ class Workspace:
 
     # --- scan_pose ---
 
+    def pose_ready(self, video: str, dur: float | None) -> dict | None:
+        """이미 훑어 둔 자세(전처리나 지난 검색): 간격마다 훑은 비율. 없으면 None."""
+        data = pose.load(pose.pose_path(video, self.pose_dir))
+        steps = sorted({float(st) for _, _, st in data.get("scanned", [])})
+        if not steps:
+            return None
+        out = {}
+        for st in steps:
+            done = pose.total(pose.scanned(data, st))
+            out[f"{st:.0f}ms"] = round(min(1.0, done / dur), 3) if dur else round(done / 1000, 1)
+        return {"scanned_ratio" if dur else "scanned_s": out}
+
     def pose_todo(self, videos: list[str] | None, start_ms: float | None, end_ms: float | None,
                   step_ms: float) -> dict[str, list]:
         """영상마다 아직 이 간격으로 훑지 않은 구간."""
@@ -252,12 +269,18 @@ class Workspace:
             data = pose.load(path)
             item = {"scanned_now_s": round(pose.total(iv) / 1000, 1)}
             if iv:
-                with gpu_lock():  # 판단 서버·전처리와 GPU를 나눠 쓰지 않는다
-                    samples, secs = pose.run_scan(self.source(v), iv, step, timeout_s)
+                # 판단 서버·전처리와 GPU를 나눠 쓰지 않는다. 전처리 pose 단계도 같은 파일을 쓰므로
+                # 잠금 안에서 다시 읽고 저장한다(기다리는 동안 전처리가 훑었으면 그 구간은 건너뛴다)
+                with gpu_lock():
+                    data = pose.load(path)
+                    iv = pose.subtract(iv, pose.scanned(data, step))
+                    samples, secs = pose.run_scan(self.source(v), iv, step, timeout_s) if iv else ([], 0.0)
+                    for s, e in iv:
+                        data = pose.merge(data, [x for x in samples if s <= x[0] <= e], s, e, step)
+                    if iv:
+                        pose.save(path, data)
                 gpu_s += secs
-                for s, e in iv:
-                    data = pose.merge(data, [x for x in samples if s <= x[0] <= e], s, e, step)
-                pose.save(path, data)
+                item["scanned_now_s"] = round(pose.total(iv) / 1000, 1)
                 item["seconds"] = round(secs, 1)
             item["samples_total"] = len(data["samples"])
             item["samples_with_people"] = sum(bool(d) for _, d in data["samples"])

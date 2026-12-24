@@ -13,8 +13,10 @@
 - zones: 카메라마다 화면을 구역으로 나눈다(vLLM 필요, YOLO 안 씀) → cache/zones/<카메라>.json
   영상들을 카메라별로 묶어 처리한다. --grid 12x8, --out 다른폴더 로 칸 수를 바꿔 비교할 수 있다.
   --model gpt-6.1-terra 처럼 주면 OpenAI API를 쓴다(uv run --env-file .env ...).
+- pose: 영상 전체를 0.5초 간격으로 YOLO 자세 모델에 돌린다(GPU) → cache/pose/<영상>.json
+  새 검색의 scan_pose와 같은 파일이다. 이미 훑은 구간(같거나 더 촘촘한 간격)은 건너뛴다. 검색 가능 여부와 상관없다.
 이미 캐시가 있으면 건너뛴다(--force로 다시 만든다).
-GPU 단계(sweep, track, clip)는 영상마다 GPU 잠금(cctv/finder/gpu.py)을 잡고 돈다. 새 검색의 판단 서버
+GPU 단계(sweep, track, clip, pose)는 영상마다 GPU 잠금(cctv/finder/gpu.py)을 잡고 돈다. 새 검색의 판단 서버
 (Qwen3.6, VRAM 약 18GB)와 같이 돌면 메모리가 모자라서다.
 """
 
@@ -27,8 +29,9 @@ from pathlib import Path
 from cctv.finder.gpu import gpu_lock
 from cctv.video import camera_key, video_key
 
-STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones")
-GPU_STAGES = ("sweep", "track", "clip")
+STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones", "pose")
+GPU_STAGES = ("sweep", "track", "clip", "pose")
+POSE_STEP_MS = 500.0  # 전처리 자세 간격. 새 검색이 더 촘촘히 보려면 scan_pose로 그 구간만 다시 훑는다
 
 
 def run_motion(video: Path, force: bool) -> str:
@@ -150,6 +153,28 @@ def run_clip(video: Path, force: bool) -> str:
     return "사진 " + ", ".join(f"{k} {v}" for k, v in by.items())
 
 
+def run_pose(video: Path, force: bool) -> str:
+    """GPU 잠금 안에서 부른다: 파일을 읽고 쓰는 것까지 잠금 안이라 새 검색의 scan_pose와 겹쳐 쓰지 않는다."""
+    from cctv.finder import pose
+    from cctv.finder.photos import probe
+
+    path = pose.pose_path(video_key(video))
+    _, dur = probe(video)
+    if not dur:
+        raise RuntimeError(f"영상 길이를 알 수 없다: {video}")
+    data = {"model": pose.MODEL.name, "samples": [], "scanned": []} if force else pose.load(path)
+    todo = pose.subtract([(0.0, dur)], pose.scanned(data, POSE_STEP_MS))
+    if not todo:
+        return "있음"
+    est = pose.estimate_s(todo, POSE_STEP_MS)
+    samples, secs = pose.run_scan(video, todo, POSE_STEP_MS, timeout_s=max(600.0, 3 * est))
+    for s, e in todo:
+        data = pose.merge(data, [x for x in samples if s <= x[0] <= e], s, e, POSE_STEP_MS)
+    pose.save(path, data)
+    people = sum(bool(d) for _, d in samples)
+    return f"훑은 구간 {pose.total(todo) / 1000:.0f}초, 표본 {len(samples)}개(사람 있음 {people}개), 훑기 {secs:.0f}초"
+
+
 def run_zones(camera: str, videos: list[Path], force: bool, out_dir: Path, grid: str, llm) -> str:
     from cctv.zones import ZoneParams, build_zones
 
@@ -193,6 +218,7 @@ def main() -> None:
         "candidates": run_candidates,
         "track": run_track,
         "clip": run_clip,
+        "pose": run_pose,
     }[args.stage]
     for v in videos:
         t0 = time.perf_counter()

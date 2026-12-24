@@ -199,8 +199,9 @@ def test_check_prep_runs_stages_in_order_and_marks_ready(tmp_path, monkeypatch):
     write(tracks, {})
     make_clip(tracks)
     write(zones / "clip.json", {})
+    worker.check_prep(con, running)  # 구역이 끝나 검색 가능해지고, 자세 단계를 띄운다
+    assert db.get_video(con, "clip")["ready"] == 1 and ran[-1] == "pose"
     worker.check_prep(con, running)
-    assert db.get_video(con, "clip")["ready"] == 1
     assert {j["status"] for j in db.prep_jobs_by_video(con)["clip"].values()} == {"done"}
 
 

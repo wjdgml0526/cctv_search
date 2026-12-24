@@ -18,7 +18,7 @@ templates = Jinja2Templates(directory=Path(__file__).parents[1] / "templates")
 
 STAGE_LABELS = {
     "motion": "움직임 찾기", "sweep": "사람·물건 찾기", "candidates": "장면 합치기",
-    "track": "사진 만들기", "clip": "검색 색인", "zones": "구역 만들기",
+    "track": "사진 만들기", "clip": "검색 색인", "zones": "구역 만들기", "pose": "자세 훑기",
 }
 
 

@@ -127,8 +127,23 @@ def test_claim_prep_waits_for_previous_stage(con):
 
 def test_ensure_prep_jobs_for_unready_video_without_jobs(con):
     db.upsert_videos(con, [video("z") | {"ready": 0}])
-    assert db.ensure_prep_jobs(con) == ["z"]
+    assert db.ensure_prep_jobs(con) == ["000000", "010000", "z"]  # 검색 가능한 두 영상에는 자세 단계만
+    jobs = db.prep_jobs_by_video(con)
+    assert list(jobs["z"]) == list(db.PREP_STAGES)
+    assert list(jobs["000000"]) == ["pose"] and jobs["000000"]["pose"]["status"] == "queued"
     assert db.ensure_prep_jobs(con) == []
+
+
+def test_pose_stage_for_ready_video_runs_without_earlier_stages(con):
+    """검색 가능한 영상(예전에 명령으로 전처리해 단계 줄이 없는 영상)도 자세 단계를 바로 가져간다."""
+    assert db.ensure_prep_jobs(con) == ["000000", "010000"]
+    job = db.claim_prep_job(con)
+    assert (job["video_key"], job["stage"]) == ("000000", "pose")
+    db.update_prep_job(con, job["id"], status="done")
+    assert db.get_video(con, "000000")["ready"] == 1
+    con.execute("UPDATE videos SET deleting = 1 WHERE key = '010000'")
+    con.execute("DELETE FROM prep_jobs WHERE video_key = '010000'")
+    assert db.ensure_prep_jobs(con) == []  # 지우는 중인 영상에는 세우지 않는다
 
 
 def test_ensure_prep_jobs_adds_new_stage_to_old_video(con):
@@ -139,10 +154,10 @@ def test_ensure_prep_jobs_adds_new_stage_to_old_video(con):
         "INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES ('old', ?, ?, 'done', '')",
         list(enumerate(old)),
     )
-    assert db.ensure_prep_jobs(con) == ["old"]
+    assert db.ensure_prep_jobs(con) == ["000000", "010000", "old"]
     jobs = db.prep_jobs_by_video(con)["old"]
     assert jobs["clip"]["status"] == "queued"
-    assert db.claim_prep_job(con)["stage"] == "clip"
+    assert db.claim_prep_job(con)["stage"] == "clip"  # 먼저 줄 선 자세 단계보다 앞선다
     assert db.ensure_prep_jobs(con) == []
 
 

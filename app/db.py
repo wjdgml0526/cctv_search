@@ -37,8 +37,10 @@ from pathlib import Path
 
 DB_PATH = Path(os.environ.get("CCTV_DB", "data/app.sqlite"))
 
-# 전처리 단계(scripts.prep_run의 단계 이름). 구역까지 끝나야 전처리가 끝난 것이다
-PREP_STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones")
+# 전처리 단계(scripts.prep_run의 단계 이름). 구역까지 끝나야 전처리가 끝난 것이다(검색할 수 있다).
+# 자세(pose)는 그 뒤에 이어 만든다. 검색 가능 여부에는 넣지 않는다(없으면 새 검색이 scan_pose로 훑는다)
+PREP_STAGES = ("motion", "sweep", "candidates", "track", "clip", "zones", "pose")
+AFTER_READY = ("pose",)  # 검색 가능한 영상에도 빠져 있으면 세우는 단계
 # 영상 파일로 보는 확장자(서버 폴더 훑기, 업로드)
 VIDEO_EXT = (".avi", ".mp4", ".mkv", ".mov")
 # 브라우저로 올린 영상을 두는 폴더. 서버 폴더 훑기가 보는 폴더 안이다.
@@ -521,17 +523,19 @@ def videos_of_camera(con: sqlite3.Connection, camera: str) -> list[dict]:
 
 
 def claim_prep_job(con: sqlite3.Connection) -> dict | None:
-    """앞 단계가 모두 끝난 queued 단계 중 가장 먼저 들어온 것을 running으로 바꿔 가져온다."""
+    """앞 단계가 모두 끝난 queued 단계 중 가장 먼저 들어온 것을 running으로 바꿔 가져온다.
+    AFTER_READY 단계(자세)는 맨 뒤로 미룬다: 새 영상이 검색 가능해지는 것을 자세 채우기가 막지 않게."""
+    late = ", ".join("?" * len(AFTER_READY))
     row = con.execute(
-        """UPDATE prep_jobs SET status = 'running', started_at = ?, error = NULL
+        f"""UPDATE prep_jobs SET status = 'running', started_at = ?, error = NULL
            WHERE id = (
                SELECT j.id FROM prep_jobs j
                WHERE j.status = 'queued' AND NOT EXISTS (
                    SELECT 1 FROM prep_jobs p
                    WHERE p.video_key = j.video_key AND p.seq < j.seq AND p.status != 'done')
-               ORDER BY j.id LIMIT 1)
+               ORDER BY j.stage IN ({late}), j.id LIMIT 1)
            RETURNING *""",
-        (now(),),
+        (now(), *AFTER_READY),
     ).fetchone()
     return dict(row) if row else None
 
@@ -557,16 +561,16 @@ def ensure_prep_jobs(con: sqlite3.Connection) -> list[str]:
     """전처리가 안 끝난 영상에 줄 서 있지 않은 단계를 세운다. 세운 영상 key들.
 
     예: 트랙은 있는데 그 카메라의 구역 파일이 없는 영상, 단계가 새로 생겨(clip) 그 결과만 없는 영상.
-    이미 만든 단계는 prep_run이 건너뛴다.
+    검색 가능한 영상(ready=1)에는 AFTER_READY 단계(자세)만 세운다. 이미 만든 단계는 prep_run이 건너뛴다.
     """
     have: dict[str, set[str]] = {}
     for r in con.execute("SELECT video_key, stage FROM prep_jobs"):
         have.setdefault(r["video_key"], set()).add(r["stage"])
     new = [
         (r["key"], i, stage, now())
-        for r in con.execute("SELECT key FROM videos WHERE ready = 0")
+        for r in con.execute("SELECT key, ready FROM videos WHERE ready = 0 OR deleting = 0")
         for i, stage in enumerate(PREP_STAGES)
-        if stage not in have.get(r["key"], set())
+        if stage not in have.get(r["key"], set()) and (not r["ready"] or stage in AFTER_READY)
     ]
     con.executemany(
         "INSERT INTO prep_jobs (video_key, seq, stage, status, created_at) VALUES (?, ?, ?, 'queued', ?)",

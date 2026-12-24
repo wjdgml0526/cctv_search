@@ -170,3 +170,34 @@ def test_code_scenes_validates(ws):
     assert [(s.start_ms, s.end_ms, s.box, s.source) for s in ok] == [
         (1000, 3000, (1, 2, 30, 40), "code:c1"), (9000, 10_000, None, "code:c1")]
     assert ok[0].note == "a" and [b.split(":")[0] for b in bad] == ["2", "3", "4", "5"]
+
+
+def test_overview_reports_prepared_pose(ws):
+    from cctv.finder import pose
+
+    data = pose.merge(pose.load(pose.pose_path(VIDEO, ws.pose_dir)), [[0.0, []]], 0.0, 5000.0, 500.0)
+    pose.save(pose.pose_path(VIDEO, ws.pose_dir), pose.merge(data, [], 0.0, 2000.0, 250.0))
+    a = ws.overview()["videos"][0]
+    assert a["ready"] == ["tracks", "clip", "pose"]
+    assert a["pose"] == {"scanned_ratio": {"250ms": 0.2, "500ms": 0.5}}  # 500ms 이하로 본 곳에 250ms도 든다
+
+
+def test_scan_pose_rereads_file_in_lock(ws, monkeypatch):
+    """잠금을 기다리는 동안 전처리가 훑어 저장했으면 그 구간은 다시 훑지 않고, 전처리 결과를 지우지 않는다."""
+    from cctv.finder import pose, tools
+
+    path = pose.pose_path(VIDEO, ws.pose_dir)
+    real_lock = tools.gpu_lock
+
+    def lock_after_prep():
+        pose.save(path, pose.merge(pose.load(path), [[0.0, [[0.9]]]], 0.0, 4000.0, 500.0))  # 기다리는 동안 전처리
+        return real_lock()
+
+    calls = []
+    monkeypatch.setattr(tools, "gpu_lock", lock_after_prep)
+    monkeypatch.setattr(pose, "run_scan", lambda src, todo, step, timeout_s: (calls.append(todo) or [], 1.0))
+    res, _ = ws.scan_pose({"videos": [VIDEO], "start_ms": 0, "end_ms": 8000, "step_ms": 500}, 60)
+    assert calls == [[(4000.0, 8000.0)]]
+    assert res["videos"][VIDEO]["scanned_now_s"] == 4.0
+    data = pose.load(path)
+    assert [0.0, [[0.9]]] in data["samples"] and pose.scanned(data, 500) == [(0.0, 8000.0)]
