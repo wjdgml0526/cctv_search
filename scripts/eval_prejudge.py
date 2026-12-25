@@ -23,7 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 from cctv.finder import photos
-from cctv.finder.judge import SYSTEM
+from cctv.finder.judge import JSON_NOTE, SCHEMA, SYSTEM
 from cctv.finder.photos import Scene
 from scripts import meva_acts
 
@@ -61,7 +61,6 @@ VIDEO_NOTE = ("\n사진 대신 영상 하나로 준다. 영상의 프레임 하�
 FRAMES_NOTE = ("\n격자 사진 대신 프레임을 한 장씩 시간 순서로 준다. 사진 한 장이 칸 하나이고, 가운데가 볼 대상이다. "
                "프레임들의 실제 영상 안 시각(ms): {}")
 
-JSON_NOTE = ('\n\n답은 JSON 한 줄로만 쓴다: {"answer": "yes" | "no" | "unsure", "reason": "...", "at_ms": 숫자 또는 null}')
 
 
 class LocalJudge:
@@ -121,7 +120,8 @@ class LlamaJudge:
         content.append({"type": "text", "text": f"질문: {question}{note}"})
         body = {"messages": [{"role": "system", "content": self.system + JSON_NOTE},
                              {"role": "user", "content": content}],
-                "temperature": 0, "max_tokens": 256, "chat_template_kwargs": {"enable_thinking": False}}
+                "temperature": 0, "max_tokens": 256, "chat_template_kwargs": {"enable_thinking": False},
+                "response_format": {"type": "json_schema", "json_schema": {"name": "judgment", "schema": SCHEMA}}}
         req = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         t0 = time.time()

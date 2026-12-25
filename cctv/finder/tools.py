@@ -64,7 +64,7 @@ TOOLS = [
          "scene_ids": {"type": ["array", "null"], "items": {"type": "string"}, "description": "set 대신 장면 번호"},
          "limit": {"type": "integer", "description": "볼 장면 수(1~40)"},
          "mode": {"type": "string", "enum": ["crop", "frame"],
-                  "description": "crop: 대상만 크게(물건·옷), frame: 화면 전체에 대상 표시(위치·행동)"},
+                  "description": "crop: 대상만 크게(물건·옷·손동작), frame: 화면 전체에 대상 표시(위치·이동)"},
          "step_ms": {"type": "number", "description": "칸 사이 간격 ms(200~2000). 짧은 동작은 짧게"}},
         ["question", "set", "scene_ids", "limit", "mode", "step_ms"]),
     _fn("run_code", "분석용 파이썬 코드를 격리된 곳에서 돌린다. 돈은 들지 않지만 시간과 GPU를 쓴다. "

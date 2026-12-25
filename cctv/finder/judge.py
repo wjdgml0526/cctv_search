@@ -114,7 +114,9 @@ class LlamaJudge:
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         content.append({"type": "text", "text": f"질문: {question}\n{_times_note(photos)}"})
         body = {"messages": [{"role": "system", "content": SYSTEM + JSON_NOTE}, {"role": "user", "content": content}],
-                "temperature": 0, "max_tokens": self.max_tokens, "chat_template_kwargs": {"enable_thinking": False}}
+                "temperature": 0, "max_tokens": self.max_tokens, "chat_template_kwargs": {"enable_thinking": False},
+                # 형식을 문법으로 강제한다(reason을 먼저 쓰게 했을 때 30%가 JSON 대신 글로 답했다, 2026-12-25 MEVA)
+                "response_format": {"type": "json_schema", "json_schema": {"name": "judgment", "schema": SCHEMA}}}
         req = urllib.request.Request(self.server.url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
